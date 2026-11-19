@@ -55,6 +55,7 @@ export interface TranscriptRenderContext {
   openQuestionId: () => string | undefined;
   questionOutcomes: ReadonlyMap<string, AskUserOutcome[]>;
   questionIds: ReadonlySet<string>;
+  queuedAskIds: readonly string[];
   askDraftSessionId: string;
   onQuestionActionsChange?: QuestionActionsCallback | undefined;
   onSubmitAsk: ((askId: string, submission: AskUserSubmission) => void | Promise<void>) | undefined;
@@ -277,7 +278,7 @@ export function renderPart(context: TranscriptRenderContext, part: ChatPart, mes
           `}
           <ask-user-card
             class=${open ? "open-question-card" : "closed-question-card"}
-            .ask=${part.ask} .open=${open}
+            .ask=${part.ask} .open=${open} .queued=${context.queuedAskIds.includes(part.ask.askId)}
             .outcomes=${context.questionOutcomes.get(part.ask.askId) ?? []}
             .draftSessionId=${context.askDraftSessionId}
             .onSubmit=${open ? context.onSubmitAsk : undefined}

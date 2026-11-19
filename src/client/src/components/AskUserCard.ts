@@ -66,6 +66,8 @@ export class AskUserCard extends LitElement {
 
   @property({ attribute: false }) ask?: AskUserRequest;
   @property({ type: Boolean }) open = false;
+  /** Answered while the agent works; Pi delivers the answer when its run ends. */
+  @property({ type: Boolean }) queued = false;
   @property({ attribute: false }) outcomes: readonly AskUserOutcome[] = [];
   @property({ attribute: false }) outcome?: AskUserOutcome;
   /** A response alongside an original request need not repeat offered options. */
@@ -125,7 +127,9 @@ export class AskUserCard extends LitElement {
           <span class="ui-transcript-card-status header-status" role="status" aria-live="polite" aria-atomic="true">
             ${open
               ? askUserMessages.t("progress", { answered: answeredCount(ask.questions, this.answers), total: ask.questions.length })
-              : askUserMessages.t("closed", { total: ask.questions.length })}
+              : this.queued && this.outcomes.length === 0
+                ? askUserMessages.t("queued")
+                : askUserMessages.t("closed", { total: ask.questions.length })}
           </span>
         </header>
         ${open ? this.renderForm(ask) : this.renderClosedQuestions(ask)}
@@ -330,6 +334,8 @@ export class AskUserCard extends LitElement {
 
   private renderRecordedAnswer(outcome: AskUserOutcome | undefined, record: AskUserQuestionRecord): TemplateResult {
     const answer = this.displayedRecordAnswer(outcome, record);
+    // A queued card's draft may differ from what was sent, e.g. after Discard.
+    if (this.queued && answer?.fromDraft === true) return html``;
     return html`
         ${answer === undefined
           ? html`<p class="unanswered-record">${askUserMessages.t("unanswered")}</p>`
