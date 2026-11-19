@@ -25,6 +25,7 @@ export default {
   sendAnyway: message("Send anyway", "Submit a partially answered question set"),
   closed: message<{ total: number }>("Closed · {total, plural, one {# question} other {# questions}}", "Closed question-set status"),
   originalQuestions: message("Original questions", "Disclosure for reviewing the closed questions and their options"),
+  queued: message("Answer queued · sent when the agent finishes", "Answer accepted while the agent works and waiting to be delivered"),
   multiple: message("Multiple choices allowed", "Historical question allowed several choices"),
   skipped: message("Questions skipped", "Recorded submitted response contains no answers"),
   sent: message("Answers sent", "Recorded submitted response contains answers"),
