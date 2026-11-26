@@ -18,9 +18,12 @@ const INTERVENTION_REQUIRED_FLAG = "core:intervention-required";
 const ALERT_TITLES = { unread: "A session is unread", question: "A session needs you" };
 // The sender has no credentials for pi-web, so it must reach the API without the public access proxy.
 const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]"]);
+// The app's persisted connection ID, compared case-sensitively by the app.
+const CONNECTION_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 
 /**
  * @typedef {{ machine: string, session: string, kind: "unread" | "question" }} Alert
+ * @typedef {{ deviceToken: string, connection?: string }} Recipient
  * @typedef {{
  *   version: 1,
  *   machine: string,
@@ -47,7 +50,7 @@ export async function startIosAlertSender(configPath, {
   if (privateKey.asymmetricKeyType !== "ec" || privateKey.asymmetricKeyDetails?.namedCurve !== "prime256v1") {
     throw new Error("APNs key file must contain a P-256 (ES256) private key");
   }
-  await readDeviceTokens(config.deviceTokenFile);
+  await readRecipients(config.deviceTokenFile);
   let state = await loadState(config.stateFile, config.machine);
   const apns = createApnsClient({ ...config, privateKey, connect, now, log });
 
@@ -74,20 +77,21 @@ export async function startIosAlertSender(configPath, {
   }
 
   async function deliver(alerts) {
-    let deviceTokens;
+    let recipients;
     try {
-      deviceTokens = await readDeviceTokens(config.deviceTokenFile);
+      recipients = await readRecipients(config.deviceTokenFile);
     } catch (error) {
       log(`skipped ${String(alerts.length)} alert(s): ${describeError(error)}`);
       return;
     }
     for (const alert of alerts) {
       const payload = alertPayload(alert);
-      for (const [index, deviceToken] of deviceTokens.entries()) {
+      for (const [index, { deviceToken, connection }] of recipients.entries()) {
         // Logs name devices by their position in the token file, never by token.
         const device = `device ${String(index + 1)}`;
         try {
-          const response = await apns.send(deviceToken, payload);
+          // Only a recipient listed with a connection ID gets the field; others keep the original payload.
+          const response = await apns.send(deviceToken, connection === undefined ? payload : { ...payload, connection });
           log(response.status === 200
             ? `submitted ${alert.kind} alert to ${device}`
             : `APNs rejected ${alert.kind} alert for ${device}: HTTP ${String(response.status)}${response.reason === undefined ? "" : ` ${response.reason}`}`);
@@ -345,17 +349,38 @@ async function readPrivateFile(path, label) {
   return readFile(path, "utf8");
 }
 
-/** One hex token per line, as the app displays it; blank lines and `#` comments are ignored. */
-async function readDeviceTokens(path) {
-  const deviceTokens = [];
+/**
+ * One hex token per line, as the app displays it, optionally followed by the ID of the app connection its alerts
+ * are for; blank lines and `#` comments are ignored. A repeated token must repeat its connection ID too, so a
+ * device never gets alerts both with and without one. Errors cite line numbers, never file contents.
+ * @returns {Promise<Recipient[]>}
+ */
+async function readRecipients(path) {
+  const recipients = [];
+  /** @type {Map<string, { line: number, connection?: string }>} */
+  const firstListings = new Map();
   for (const [index, line] of (await readPrivateFile(path, "Device token file")).split("\n").entries()) {
     const entry = line.trim();
     if (entry === "" || entry.startsWith("#")) continue;
-    if (!/^(?:[0-9a-f]{2})+$/i.test(entry)) throw new Error(`Device token file line ${String(index + 1)} is not a hex device token`);
-    deviceTokens.push(entry.toLowerCase());
+    const lineNumber = index + 1;
+    const [token, connection, ...extra] = entry.split(/[ \t]+/);
+    if (!/^(?:[0-9a-f]{2})+$/i.test(token)) throw new Error(`Device token file line ${String(lineNumber)} does not start with a hex device token`);
+    if (extra.length > 0) throw new Error(`Device token file line ${String(lineNumber)} holds more than a device token and a connection ID`);
+    if (connection !== undefined && !CONNECTION_ID_PATTERN.test(connection)) {
+      throw new Error(`Device token file line ${String(lineNumber)} has an invalid connection ID`);
+    }
+    const deviceToken = token.toLowerCase();
+    const first = firstListings.get(deviceToken);
+    if (first === undefined) {
+      firstListings.set(deviceToken, { line: lineNumber, connection });
+    } else if (first.connection !== connection) {
+      const difference = first.connection === undefined || connection === undefined ? "with and without a connection ID" : "with different connection IDs";
+      throw new Error(`Device token file lines ${String(first.line)} and ${String(lineNumber)} list one device token ${difference}`);
+    }
+    recipients.push(connection === undefined ? { deviceToken } : { deviceToken, connection });
   }
-  if (deviceTokens.length === 0) throw new Error("Device token file lists no device tokens");
-  return deviceTokens;
+  if (recipients.length === 0) throw new Error("Device token file lists no device tokens");
+  return recipients;
 }
 
 /** @returns {Promise<SenderState>} */
