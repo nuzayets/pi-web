@@ -204,6 +204,59 @@ it("reuses the provider token until it is 50 minutes old", async () => {
   expect(verifiedProviderToken(third).claims).toEqual({ iss: TEAM_ID, iat: (START_TIME + 50 * 60 * 1000) / 1000 });
 });
 
+it("adds a listed connection ID only to that recipient's alerts, keeping servers with the same raw IDs apart", async () => {
+  // Two pi-web servers, each with its own sender, both call their machine "local" and hold a session "session-1".
+  const legacyDevice = "c3".repeat(32);
+  const emitted = [];
+  for (const [server, tokenLines] of [
+    ["home", [`${ACCEPTED_DEVICE} conn-Home_1`, legacyDevice, legacyDevice]],
+    ["work", [`  ${ACCEPTED_DEVICE.toUpperCase()}\tconn-home_1  `]],
+  ]) {
+    await writeFile(join(directory, "device-tokens.txt"), `${tokenLines.join("\n")}\n`);
+    await writeConfig({ stateFile: `${server}-state.json` });
+    const { peers, sender, socket } = await startSender();
+    socket.open();
+    socket.receive(joinFrame(), unreadEvent("session-1", 1));
+    await sender.stop();
+    emitted.push(...peers.requests.map((submitted) => `${server} ${submitted.headers[":path"]} ${submitted.bodyText}`));
+  }
+
+  const legacyPayload = '{"aps":{"alert":{"title":"A session is unread"}},"machine":"local","session":"session-1","kind":"unread"';
+  expect(emitted).toEqual([
+    `home /3/device/${ACCEPTED_DEVICE} ${legacyPayload},"connection":"conn-Home_1"}`,
+    `home /3/device/${legacyDevice} ${legacyPayload}}`,
+    `home /3/device/${legacyDevice} ${legacyPayload}}`,
+    `work /3/device/${ACCEPTED_DEVICE} ${legacyPayload},"connection":"conn-home_1"}`,
+  ]);
+});
+
+it("refuses a malformed or inconsistently paired token file by line number alone and sends nothing", async () => {
+  const peers = fakePeers();
+  const address = "https://192.0.2.10:8504/";
+  for (const [tokenLines, message] of [
+    [[`${ACCEPTED_DEVICE} ${"c".repeat(129)}`], "Device token file line 1 has an invalid connection ID"],
+    [[`${ACCEPTED_DEVICE} ${address}`], "Device token file line 1 has an invalid connection ID"],
+    [[`${ACCEPTED_DEVICE} conn-1 ${address}`], "Device token file line 1 holds more than a device token and a connection ID"],
+    [["conn-1"], "Device token file line 1 does not start with a hex device token"],
+    [[`${ACCEPTED_DEVICE} conn-1`, "", ACCEPTED_DEVICE], "Device token file lines 1 and 3 list one device token with and without a connection ID"],
+    [[REJECTED_DEVICE, `${ACCEPTED_DEVICE} conn-1`, `${ACCEPTED_DEVICE.toUpperCase()} Conn-1`], "Device token file lines 2 and 3 list one device token with different connection IDs"],
+  ]) {
+    await writeFile(join(directory, "device-tokens.txt"), `${tokenLines.join("\n")}\n`);
+    await expect(startIosAlertSender(configPath, peers.deps)).rejects.toThrow(new Error(message));
+  }
+  expect(peers.sockets).toEqual([]);
+
+  // An edit while running is checked again before every delivery.
+  await writeFile(join(directory, "device-tokens.txt"), `${ACCEPTED_DEVICE} conn-1\n`);
+  const run = await startSender();
+  run.socket.open();
+  await writeFile(join(directory, "device-tokens.txt"), `${ACCEPTED_DEVICE} conn-1\n${ACCEPTED_DEVICE}\n`);
+  run.socket.receive(joinFrame(), unreadEvent("session-1", 1));
+  await run.sender.stop();
+  expect(run.peers.requests).toEqual([]);
+  expect(run.peers.logs).toContain("skipped 1 alert(s): Device token file lines 1 and 2 list one device token with and without a connection ID");
+});
+
 it("refuses a non-loopback pi-web URL and a key file readable by others", async () => {
   const peers = fakePeers();
   await writeConfig({ piWebUrl: "https://pi-web.example.com" });
@@ -278,7 +331,7 @@ function fakePeers({ catalog = unreadCatalog("catalog-1", []), catalogStatus = 2
       session.request = (headers) => {
         const stream = Object.assign(new EventEmitter(), { setEncoding() {}, setTimeout() {} });
         stream.end = (body) => {
-          peers.requests.push({ origin, headers, body: JSON.parse(body) });
+          peers.requests.push({ origin, headers, body: JSON.parse(body), bodyText: body });
           const rejected = headers[":path"] === `/3/device/${REJECTED_DEVICE}`;
           queueMicrotask(() => {
             stream.emit("response", { ":status": rejected ? 400 : 200 });

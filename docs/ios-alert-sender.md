@@ -26,6 +26,20 @@ Each alert is a separate HTTP/2 request per device token, with `apns-push-type: 
 
 It holds no transcript text, path or session name, because Apple's servers carry it.
 
+A device listed with a [connection ID](#connection-ids) also gets that ID as the last field, so the app opens the session on the connection it belongs to:
+
+```json
+{
+  "aps": { "alert": { "title": "A session needs you" } },
+  "machine": "local",
+  "session": "<sessionId>",
+  "kind": "question",
+  "connection": "<connection ID>"
+}
+```
+
+The ID goes only to the device it is listed with. A device listed by token alone gets exactly the first payload, with no `connection` field.
+
 ## Requirements
 
 - Node.js 22.19 or newer. The sender uses only Node built-ins.
@@ -37,7 +51,7 @@ It holds no transcript text, path or session name, because Apple's servers carry
 Keep these files in a private directory outside the repository, readable only by you (`chmod 600`). The sender refuses a key or token file with any group or other permissions.
 
 - **APNs key**: the `.p8` file Apple issued.
-- **Device tokens**: one hex token per line, copied from the app. Blank lines and lines starting with `#` are ignored. The file is read again whenever alerts are sent, so edits apply without a restart. Logs refer to tokens by position (`device 2`), never by value.
+- **Device tokens**: one device per line, copied from the app: its hex token, optionally followed by a space and a [connection ID](#connection-ids). Blank lines and lines starting with `#` are ignored. The file is read again whenever alerts are sent, so edits apply without a restart. Logs refer to tokens by position (`device 2`), never by value.
 - **Config**: relative paths resolve against the config file's directory. The sender creates the state file.
 
 ```json
@@ -59,7 +73,41 @@ Run it from a pi-web checkout and stop it with Ctrl-C:
 node scripts/ios-alert-sender.mjs ~/.config/pi-web-ios-alerts/config.json
 ```
 
-Logs report connections and per-device submission results, including Apple's rejection reason. They contain no tokens, key identifiers or session IDs. A submitted request means only that Apple accepted it; APNs can still delay or drop the alert.
+Logs report connections and per-device submission results, including Apple's rejection reason. They contain no tokens, connection IDs, key identifiers or session IDs. A submitted request means only that Apple accepted it; APNs can still delay or drop the alert.
+
+## Connection IDs
+
+The app can hold connections to several pi-web servers, whose machine and session IDs can coincide, such as `local`. A connection ID tells the app which of its connections an alert belongs to.
+
+Launched with `--development-push`, the app writes two owner-only files side by side in its container:
+
+- `development-push-token`: the device's hex token alone, as before;
+- `development-push-connections`: one `<connectionId> <address>` line per connection that gets pushes, with no token.
+
+To pair the device with this sender's pi-web, find the line in `development-push-connections` whose address is that server's. In the sender's device token file, write the hex token from `development-push-token`, a space, and that line's connection ID. Leave the address out: it only tells the lines apart, and the sender rejects anything after the connection ID. Do not paste the token or the address into logs or chat. Lines with and without a connection ID can share a file:
+
+```text
+# A device paired with its connection to this pi-web
+<hex device token> <connection ID>
+# A device listed by token alone
+<hex device token>
+```
+
+A connection ID is 1 to 128 ASCII letters, digits, `_` or `-`, copied exactly; case matters. The sender refuses to start, or skips the alerts when the file changes while it runs, if the file has:
+
+- a malformed line or connection ID;
+- one token listed both with and without a connection ID;
+- one token listed with two different connection IDs.
+
+These errors name line numbers only, never tokens or connection IDs. As before, a token listed more than once in the same way gets each alert once per line.
+
+A bare `<hex>` line still works as before and never sends a connection ID, even if the device has one for this pi-web. The app opens a session from such an alert only while exactly one of its connections gets pushes.
+
+A device that receives alerts from several pi-web servers appears in each of their senders' files with the same token and, in each file, the connection ID of its connection to that server.
+
+### Re-pairing
+
+A connection ID belongs to one connection on one device. Replacing a connection's address in the app's Settings, or adding a connection again, gives it a new ID. The app rewrites its files only when launched with `--development-push`, so after either change, launch it that way again. Then find the server's address in the new `development-push-connections` and replace the connection ID on the device's line in the file of the sender for that pi-web. Other lines, bare-token lines and other senders' files stay as they are. Until the line is updated, the device still receives the alerts, but tapping one opens no session.
 
 ## Restarts and reconnects
 
@@ -84,7 +132,7 @@ The pilot runs one sender for one machine, normally `local`. It reads the machin
 
 ## Tests
 
-`scripts/ios-alert-sender.test.mjs` drives the sender with fake pi-web socket and HTTP peers, a fake HTTP/2 peer and a generated key. It checks the exact request path, headers, signed provider token and payload; completion ordering, manual marks, question edges, epoch and catalog resets; and catch-up after a restart, a late daemon subscription or a failed catalog read. It never contacts pi-web, Apple or the network.
+`scripts/ios-alert-sender.test.mjs` drives the sender with fake pi-web socket and HTTP peers, a fake HTTP/2 peer and a generated key. It checks the exact request path, headers, signed provider token and payload, including the exact payload bytes with and without a connection ID; device token file validation; completion ordering, manual marks, question edges, epoch and catalog resets; and catch-up after a restart, a late daemon subscription or a failed catalog read. It never contacts pi-web, Apple or the network.
 
 ```sh
 npm test -- scripts/ios-alert-sender.test.mjs
