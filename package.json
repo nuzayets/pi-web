@@ -123,7 +123,7 @@
     "@codemirror/view": "6.44.2",
     "@earendil-works/pi-agent-core": "^1.7.0",
     "@earendil-works/pi-ai": "^1.7.0",
-    "@earendil-works/pi-coding-agent": "^1.7.0",
+    "@earendil-works/pi-coding-agent": "https://github.com/nuzayets/pi/releases/download/pi-coding-agent-v1.7.0-p5yr.4/earendil-works-pi-coding-agent-1.7.0-b862d2472c36.tgz",
     "@playwright/test": "^1.65.1",
     "@types/css-tree": "^3.2.0",
     "@types/node": "^26.6.11",
