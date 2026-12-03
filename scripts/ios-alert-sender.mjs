@@ -1,12 +1,13 @@
 // Development pilot: turns one pi-web machine's unread and question signals into
-// generic alerts on Apple's development APNs sandbox. See docs/ios-alert-sender.md.
+// generic alerts through Apple's APNs sandbox, or production when configured. See docs/ios-alert-sender.md.
 import { createPrivateKey, sign } from "node:crypto";
 import { readFile, rename, stat, writeFile } from "node:fs/promises";
 import { connect as connectHttp2, constants as http2Constants } from "node:http2";
 import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-const APNS_SANDBOX_ORIGIN = "https://api.sandbox.push.apple.com";
+// Device and provider tokens go only to Apple: the config picks one of these by name, never a URL.
+const APNS_ORIGINS = { sandbox: "https://api.sandbox.push.apple.com", production: "https://api.push.apple.com" };
 // Apple rejects provider tokens older than an hour and throttles refreshes more frequent than every 20 minutes.
 const PROVIDER_TOKEN_LIFETIME_MS = 50 * 60 * 1000;
 const APNS_REQUEST_TIMEOUT_MS = 10_000;
@@ -244,7 +245,7 @@ function alertPayload(alert) {
   return { aps: { alert: { title: ALERT_TITLES[alert.kind] } }, machine: alert.machine, session: alert.session, kind: alert.kind };
 }
 
-function createApnsClient({ teamId, keyId, bundleId, privateKey, connect, now, log }) {
+function createApnsClient({ apnsOrigin, teamId, keyId, bundleId, privateKey, connect, now, log }) {
   let session;
   let token;
 
@@ -258,7 +259,7 @@ function createApnsClient({ teamId, keyId, bundleId, privateKey, connect, now, l
 
   function openSession() {
     if (session !== undefined && !session.closed && !session.destroyed) return session;
-    const opened = connect(APNS_SANDBOX_ORIGIN);
+    const opened = connect(apnsOrigin);
     // In-flight requests reject on their own; an idle failure only retires the connection.
     opened.on("error", (error) => { log(`APNs connection failed: ${describeError(error)}`); });
     opened.on("close", () => { if (session === opened) session = undefined; });
@@ -318,7 +319,13 @@ async function loadConfig(configPath) {
   if (!isRecord(config)) throw new Error("Alert sender config must be a JSON object");
   const text = (field) => requireText(config[field], `Config field ${field}`);
   const fileFromConfig = (field) => resolve(dirname(resolve(configPath)), text(field));
+  // Optional so existing sandbox configs keep working unchanged.
+  const environment = config.apnsEnvironment === undefined ? "sandbox" : config.apnsEnvironment;
+  if (environment !== "sandbox" && environment !== "production") {
+    throw new Error('Config field apnsEnvironment must be "sandbox" or "production"');
+  }
   return {
+    apnsOrigin: APNS_ORIGINS[environment],
     piWebUrl: text("piWebUrl"),
     machine: text("machine"),
     bundleId: text("bundleId"),

@@ -1,8 +1,8 @@
 # iOS alert sender (development pilot)
 
-`scripts/ios-alert-sender.mjs` sends a push alert to an iPhone or iPad when a pi-web session becomes unread or needs an answer, even while the app is suspended. It is an optional development tool: it submits only to Apple's development sandbox (`api.sandbox.push.apple.com`), and pi-web neither installs nor starts it.
+`scripts/ios-alert-sender.mjs` sends a push alert to an iPhone or iPad when a pi-web session becomes unread or needs an answer, even while the app is suspended. It is an optional development tool: it submits to Apple's development sandbox (`api.sandbox.push.apple.com`) unless its config [chooses production](#apns-environment), and pi-web neither installs nor starts it.
 
-So far it has been verified only against synthetic fixtures with fake pi-web, fake APNs, and throwaway keys. Delivery through the real sandbox to a device has not been tested.
+So far it has been verified only against synthetic fixtures with fake pi-web, fake APNs, and throwaway keys. Delivery through Apple's sandbox or production service to a device has not been tested.
 
 ## What it sends
 
@@ -44,7 +44,7 @@ The ID goes only to the device it is listed with. A device listed by token alone
 
 - Node.js 22.19 or newer. The sender uses only Node built-ins.
 - pi-web's web/API server reachable at an `http://` loopback address (`127.0.0.1`, `localhost` or `[::1]`). The sender has no pi-web credentials and refuses other hosts, including redirects to them.
-- A development-signed build of the iOS app with the `aps-environment` entitlement, and an APNs auth key (`.p8` file, Key ID, Team ID). Obtaining these requires a paid Apple Developer account and happens outside this repository.
+- A build of the iOS app with the `aps-environment` entitlement, and an APNs auth key (`.p8` file, Key ID, Team ID) that Apple allows for that build's [environment](#apns-environment) and bundle ID. Obtaining these requires a paid Apple Developer account and happens outside this repository.
 
 ## Set up
 
@@ -67,6 +67,21 @@ Keep these files in a private directory outside the repository, readable only by
 }
 ```
 
+### APNs environment
+
+The optional `apnsEnvironment` field chooses where alerts go:
+
+| Value | APNs host | For device tokens from |
+| --- | --- | --- |
+| `"sandbox"`, or no field | `api.sandbox.push.apple.com` | development-signed builds |
+| `"production"` | `api.push.apple.com` | TestFlight and App Store builds |
+
+Any other value, including a URL, stops the sender before it connects to pi-web or Apple. Only the host changes: requests, payloads and connection IDs are the same in both environments.
+
+A device token works only in the environment of the build that registered it; Apple rejects it in the other one, typically with `BadDeviceToken`.
+
+For the PiNative TestFlight pilot, set `"apnsEnvironment": "production"` and use a production APNs key scoped to the app's bundle ID (the `bundleId` topic). On the device running the TestFlight build, open PiNative's **Notifications** settings, turn on **Notify me about sessions**, and allow notifications in iOS. Use **Share Pairing Line** for the intended server, identified by its address, to get the production device token and its connection ID. Put that line in the production sender's device token file, not in logs or chat. Keep the production sender's token and state files separate from the sandbox sender's.
+
 Run it from a pi-web checkout and stop it with Ctrl-C:
 
 ```sh
@@ -79,7 +94,7 @@ Logs report connections and per-device submission results, including Apple's rej
 
 The app can hold connections to several pi-web servers, whose machine and session IDs can coincide, such as `local`. A connection ID tells the app which of its connections an alert belongs to.
 
-Launched with `--development-push`, the app writes two owner-only files side by side in its container:
+For TestFlight, use **Share Pairing Line** as described under [APNs environment](#apns-environment). In the development launch workflow, `--development-push` makes the app write two owner-only files side by side in its container:
 
 - `development-push-token`: the device's hex token alone, as before;
 - `development-push-connections`: one `<connectionId> <address>` line per connection that gets pushes, with no token.
@@ -107,7 +122,7 @@ A device that receives alerts from several pi-web servers appears in each of the
 
 ### Re-pairing
 
-A connection ID belongs to one connection on one device. Replacing a connection's address in the app's Settings, or adding a connection again, gives it a new ID. The app rewrites its files only when launched with `--development-push`, so after either change, launch it that way again. Then find the server's address in the new `development-push-connections` and replace the connection ID on the device's line in the file of the sender for that pi-web. Other lines, bare-token lines and other senders' files stay as they are. Until the line is updated, the device still receives the alerts, but tapping one opens no session.
+A connection ID belongs to one connection on one device. Replacing a connection's address in the app's Settings, or adding a connection again, gives it a new ID. On TestFlight, use **Share Pairing Line** again for the intended server and replace the old line in that server's sender token file. In the development launch workflow, relaunch with `--development-push`, find the server's address in the new `development-push-connections`, and replace the connection ID on the device's line. Other lines, bare-token lines and other senders' files stay as they are. Until the line is updated, the device still receives the alerts, but tapping one opens no session.
 
 ## Restarts and reconnects
 
@@ -132,7 +147,7 @@ The pilot runs one sender for one machine, normally `local`. It reads the machin
 
 ## Tests
 
-`scripts/ios-alert-sender.test.mjs` drives the sender with fake pi-web socket and HTTP peers, a fake HTTP/2 peer and a generated key. It checks the exact request path, headers, signed provider token and payload, including the exact payload bytes with and without a connection ID; device token file validation; completion ordering, manual marks, question edges, epoch and catalog resets; and catch-up after a restart, a late daemon subscription or a failed catalog read. It never contacts pi-web, Apple or the network.
+`scripts/ios-alert-sender.test.mjs` drives the sender with fake pi-web socket and HTTP peers, a fake HTTP/2 peer and a generated key. It checks the exact request path, headers, signed provider token and payload, including the exact payload bytes with and without a connection ID; the APNs host for each `apnsEnvironment` and the refusal of any other value before a connection; device token file validation; completion ordering, manual marks, question edges, epoch and catalog resets; and catch-up after a restart, a late daemon subscription or a failed catalog read. It never contacts pi-web, Apple or the network.
 
 ```sh
 npm test -- scripts/ios-alert-sender.test.mjs
