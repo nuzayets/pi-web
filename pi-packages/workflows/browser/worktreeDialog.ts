@@ -204,7 +204,7 @@ export function openWorktreeDialog(context: DialogContext, peer: PluginPeer, ini
   function setMode(next: WorktreeMode) {
     if (mode === next || busy || finished) return;
     mode = next;
-    if (ready) errorText = () => "";
+    if (ready) errorText = statusText = () => "";
     render();
   }
   async function listFolders(query: string) {
@@ -362,6 +362,14 @@ export function openWorktreeDialog(context: DialogContext, peer: PluginPeer, ini
       const result = object(await request("dispatch", {
         base: ref, description: purpose, ...(configuredParent === undefined ? {} : { worktreeParent: configuredParent }),
       }, { signal: controller.signal }));
+      const rejection = rejectionMessage(result);
+      if (rejection !== undefined) {
+        // The server stopped before starting a session, so the unchanged draft may be corrected and sent again.
+        finished = false;
+        statusText = () => t("rejected");
+        errorText = () => rejection;
+        return;
+      }
       resultTarget = { kind: "conversation", workspaceId: text(result["workspaceId"]), sessionId: text(result["sessionId"]) };
       statusText = () => t("started");
     } catch (cause) {
@@ -462,6 +470,8 @@ export function openWorktreeDialog(context: DialogContext, peer: PluginPeer, ini
       busy = false;
       render();
       if (finished) (resultTarget === undefined ? cancel : go).focus();
+      // An unfinished dispatch was rejected before starting a session.
+      else if (mode === "agent") startingPoint.focus();
     });
   });
   document.body.append(host);
@@ -523,6 +533,12 @@ function isObject(value: JsonValue): value is JsonObject {
 function object(value: JsonValue): JsonObject {
   if (!isObject(value)) throw new ResponseError("invalidResponse");
   return value;
+}
+/** Only an exact `{ rejected }` result is a definite rejection; anything else stays uncertain. */
+function rejectionMessage(result: JsonObject): string | undefined {
+  if (!Object.hasOwn(result, "rejected")) return undefined;
+  if (Object.keys(result).length !== 1) throw new ResponseError("invalidResponse");
+  return text(result["rejected"]);
 }
 function text(value: JsonValue | undefined): string {
   if (typeof value !== "string" || value === "") throw new ResponseError("invalidResponse");
