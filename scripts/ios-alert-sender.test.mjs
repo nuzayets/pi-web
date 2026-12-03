@@ -1,8 +1,10 @@
+import { spawnSync } from "node:child_process";
 import { generateKeyPairSync, verify } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { startIosAlertSender } from "./ios-alert-sender.mjs";
 
@@ -376,6 +378,192 @@ it("refuses a session selector that is not a non-empty string before connecting 
   expect(peers.connections).toEqual([]);
 });
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** Writes the native-ios-push plugin's enrollment file and points an automatic production sender at it. */
+async function useRegistrations(devices, { file = "registrations.json", stateFile = "state.json" } = {}) {
+  if (devices !== undefined) await writeFile(join(directory, file), `${JSON.stringify({ version: 1, devices })}\n`, { mode: 0o600 });
+  await writeConfig({ deviceTokenFile: undefined, registrationFile: file, apnsEnvironment: "production", stateFile });
+}
+
+it("sends every alert to each enrolled device with its connection ID until its enrollment expires, live and in catch-up", async () => {
+  const thirdDevice = "c3".repeat(32);
+  await useRegistrations([
+    { token: ACCEPTED_DEVICE, connection: "conn-ipad", expiresAt: START_TIME + 30 * DAY_MS },
+    { token: thirdDevice, connection: "conn-phone", expiresAt: START_TIME + DAY_MS },
+    { token: REJECTED_DEVICE, connection: "conn-old", expiresAt: START_TIME },
+  ]);
+  // Each run stops its sender, so all its deliveries finish at that run's clock; state carries over between runs.
+  const requests = [];
+  const logs = [];
+  for (const [time, frames] of [
+    [START_TIME, [joinFrame(), unreadEvent("session-1", 1)]],
+    // The second device's enrollment ends at its expiresAt: a device is enrolled only while now < expiresAt.
+    [START_TIME + DAY_MS - 1, [joinFrame(), machineStatus("epoch-1", { "session-2": QUESTION })]],
+    [START_TIME + DAY_MS, [joinFrame(), unreadEvent("session-3", 2)]],
+  ]) {
+    const { peers, sender, socket } = await startSender();
+    peers.time = time;
+    socket.open();
+    socket.receive(...frames);
+    await sender.stop();
+    expect(peers.connections).toEqual(["https://api.push.apple.com"]);
+    requests.push(...peers.requests);
+    logs.push(...peers.logs);
+  }
+
+  expect(requests.map(({ headers, body }) => `${headers[":path"].slice("/3/device/".length)} ${body.kind}:${body.session} ${body.connection}`)).toEqual([
+    `${ACCEPTED_DEVICE} unread:session-1 conn-ipad`,
+    `${thirdDevice} unread:session-1 conn-phone`,
+    `${ACCEPTED_DEVICE} question:session-2 conn-ipad`,
+    `${thirdDevice} question:session-2 conn-phone`,
+    `${ACCEPTED_DEVICE} unread:session-3 conn-ipad`,
+  ]);
+  const logged = logs.join("\n");
+  for (const identifier of [ACCEPTED_DEVICE, thirdDevice, REJECTED_DEVICE, "conn-ipad", "conn-phone", "conn-old", "session-1"]) {
+    expect(logged).not.toContain(identifier);
+  }
+
+  // Catch-up after a restart past the last expiry sends nothing.
+  const restarted = await startSender({ catalog: unreadCatalog("catalog-1", [["session-4", 3]]) });
+  restarted.peers.time = START_TIME + 30 * DAY_MS;
+  restarted.socket.open();
+  restarted.socket.receive(joinFrame());
+  await restarted.sender.stop();
+  expect(restarted.peers.fetches).toHaveLength(1);
+  expect(restarted.peers.connections).toEqual([]);
+  expect(restarted.peers.logs).toContain("no enrolled devices for 1 alert(s)");
+});
+
+it("checks expiry during fan-out and reloads enrollments between alerts in one catch-up", async () => {
+  const expiring = "c3".repeat(32);
+  const rotated = "d4".repeat(32);
+  const expiresLater = START_TIME + DAY_MS;
+  await useRegistrations([
+    { token: ACCEPTED_DEVICE, connection: "conn-A", expiresAt: expiresLater },
+    { token: expiring, connection: "conn-expiring", expiresAt: START_TIME + 1 },
+    { token: REJECTED_DEVICE, connection: "conn-B", expiresAt: expiresLater },
+  ]);
+  let run = await startSender();
+  run.socket.receive(joinFrame());
+  await run.sender.stop();
+
+  run = await startSender({
+    catalog: unreadCatalog("catalog-1", [["first", 1], ["second", 2]]),
+    async beforeApnsResponse({ headers, body }, peers) {
+      if (body.session !== "first") return;
+      if (headers[":path"] === `/3/device/${ACCEPTED_DEVICE}`) peers.time = START_TIME + 1;
+      if (headers[":path"] === `/3/device/${REJECTED_DEVICE}`) {
+        await writeFile(join(directory, "registrations.json"), JSON.stringify({
+          version: 1,
+          devices: [{ token: rotated, connection: "conn-A", expiresAt: expiresLater }],
+        }));
+      }
+    },
+  });
+  run.socket.receive(joinFrame());
+  await run.sender.stop();
+  expect(run.peers.requests.map(({ headers, body }) => [headers[":path"], body.session, body.connection])).toEqual([
+    [`/3/device/${ACCEPTED_DEVICE}`, "first", "conn-A"],
+    [`/3/device/${REJECTED_DEVICE}`, "first", "conn-B"],
+    [`/3/device/${rotated}`, "second", "conn-A"],
+  ]);
+});
+
+it("keeps one manual token snapshot for the whole catch-up batch", async () => {
+  let run = await startSender();
+  run.socket.receive(joinFrame());
+  await run.sender.stop();
+
+  run = await startSender({
+    catalog: unreadCatalog("catalog-1", [["first", 1], ["second", 2]]),
+    async beforeApnsResponse({ headers, body }) {
+      if (body.session === "first" && headers[":path"] === `/3/device/${REJECTED_DEVICE}`) {
+        await writeFile(join(directory, "device-tokens.txt"), `${REJECTED_DEVICE}\n`);
+      }
+    },
+  });
+  run.socket.receive(joinFrame());
+  await run.sender.stop();
+  expect(acceptedAlerts(run.peers)).toEqual(["unread:first", "unread:second"]);
+});
+
+it("treats a missing or empty enrollment file as no devices", async () => {
+  for (const devices of [undefined, []]) {
+    await useRegistrations(devices, { file: `registrations-${String(devices?.length)}.json`, stateFile: `state-${String(devices?.length)}.json` });
+    const { peers, sender, socket } = await startSender();
+    socket.open();
+    socket.receive(joinFrame(), unreadEvent("session-1", 1));
+    await sender.stop();
+    expect(peers.connections).toEqual([]);
+    expect(peers.logs).toContain("no enrolled devices for 1 alert(s)");
+  }
+});
+
+it("refuses a malformed, oversized or exposed enrollment file at start and withholds alerts when it breaks later", async () => {
+  const device = (overrides = {}) => ({ token: ACCEPTED_DEVICE, connection: "conn-1", expiresAt: START_TIME + DAY_MS, ...overrides });
+  const peers = fakePeers();
+  for (const [source, message] of [
+    ["{", "Registration file is not valid JSON"],
+    [{ version: 2, devices: [] }, "Registration file is malformed"],
+    [{ version: 1, devices: [], extra: true }, "Registration file is malformed"],
+    [{ version: 1, devices: [device({ token: ACCEPTED_DEVICE.toUpperCase() })] }, "Registration file is malformed"],
+    [{ version: 1, devices: [device({ token: "ab".repeat(101) })] }, "Registration file is malformed"],
+    [{ version: 1, devices: [device({ connection: "https://192.0.2.10/" })] }, "Registration file is malformed"],
+    [{ version: 1, devices: [device({ expiresAt: "soon" })] }, "Registration file is malformed"],
+    [{ version: 1, devices: [device({ note: "x" })] }, "Registration file is malformed"],
+    [{ version: 1, devices: [device(), device({ connection: "conn-2" })] }, "Registration file is malformed"],
+    [{ version: 1, devices: [device(), device({ token: REJECTED_DEVICE })] }, "Registration file is malformed"],
+    [{ version: 1, devices: Array.from({ length: 65 }, (_, index) => device({ token: index.toString(16).padStart(2, "0").repeat(32), connection: `conn-${String(index)}` })) }, "Registration file is malformed"],
+  ]) {
+    await useRegistrations();
+    await writeFile(join(directory, "registrations.json"), typeof source === "string" ? source : JSON.stringify(source), { mode: 0o600 });
+    await chmod(join(directory, "registrations.json"), 0o600);
+    await expect(startIosAlertSender(configPath, peers.deps)).rejects.toThrow(new Error(message));
+  }
+  await chmod(join(directory, "registrations.json"), 0o644);
+  await expect(startIosAlertSender(configPath, peers.deps)).rejects.toThrow("Registration file must be readable only by its owner");
+  expect(peers.sockets).toEqual([]);
+
+  await useRegistrations([device()]);
+  await chmod(join(directory, "registrations.json"), 0o600);
+  const run = await startSender();
+  run.socket.open();
+  await writeFile(join(directory, "registrations.json"), "{\"version\":1,\"devices\":[");
+  run.socket.receive(joinFrame(), unreadEvent("session-1", 1));
+  await run.sender.stop();
+  expect(run.peers.connections).toEqual([]);
+  expect(run.peers.logs).toContain("skipped 1 alert(s): Registration file is not valid JSON");
+  expect(JSON.parse(await readFile(join(directory, "state.json"), "utf8")).unread.completionOrder).toBe(1);
+});
+
+it("refuses a config that combines or omits the recipient files, or leaves an automatic sender's environment implicit", async () => {
+  const peers = fakePeers();
+  await writeConfig({ registrationFile: "registrations.json", apnsEnvironment: "production" });
+  await expect(startIosAlertSender(configPath, peers.deps)).rejects.toThrow(new Error("Config must set exactly one of deviceTokenFile and registrationFile"));
+  await writeConfig({ deviceTokenFile: undefined });
+  await expect(startIosAlertSender(configPath, peers.deps)).rejects.toThrow(new Error("Config must set exactly one of deviceTokenFile and registrationFile"));
+  await writeConfig({ deviceTokenFile: undefined, registrationFile: "registrations.json" });
+  await expect(startIosAlertSender(configPath, peers.deps)).rejects.toThrow(new Error("Config field apnsEnvironment is required with registrationFile"));
+  expect(peers.sockets).toEqual([]);
+});
+
+it("rejects a sender state path that resolves to the enrollment path even when neither file exists", async () => {
+  await useRegistrations(undefined, { stateFile: "./unused/../registrations.json" });
+  const peers = fakePeers();
+  await expect(startIosAlertSender(configPath, peers.deps)).rejects.toThrow("registrationFile and stateFile must name different files");
+  expect(peers.sockets).toEqual([]);
+  await expect(readFile(join(directory, "registrations.json"))).rejects.toMatchObject({ code: "ENOENT" });
+});
+
+it("runs as an installed command through a symlink, as npm installs package bins", async () => {
+  const command = join(directory, "pi-web-ios-alert-sender");
+  await symlink(fileURLToPath(new URL("./ios-alert-sender.mjs", import.meta.url)), command);
+  const result = spawnSync(command, [], { encoding: "utf8" });
+  expect(result.status).toBe(2);
+  expect(result.stderr).toBe("Usage: pi-web-ios-alert-sender <config.json>\n");
+});
+
 function writeConfig(overrides = {}) {
   return writeFile(configPath, JSON.stringify({
     piWebUrl: "http://127.0.0.1:8504",
@@ -397,7 +585,7 @@ async function startSender(options) {
 }
 
 /** Fake pi-web socket and HTTP peers plus an APNs HTTP/2 peer that rejects one device. */
-function fakePeers({ catalog = unreadCatalog("catalog-1", []), catalogStatus = 200 } = {}) {
+function fakePeers({ catalog = unreadCatalog("catalog-1", []), catalogStatus = 200, beforeApnsResponse } = {}) {
   const peers = { sockets: [], fetches: [], connections: [], catalog, requests: [], logs: [], time: START_TIME };
   class FakeWebSocket {
     binaryType = "blob";
@@ -441,9 +629,16 @@ function fakePeers({ catalog = unreadCatalog("catalog-1", []), catalogStatus = 2
       session.request = (headers) => {
         const stream = Object.assign(new EventEmitter(), { setEncoding() {}, setTimeout() {} });
         stream.end = (body) => {
-          peers.requests.push({ origin, headers, body: JSON.parse(body), bodyText: body });
+          const request = { origin, headers, body: JSON.parse(body), bodyText: body };
+          peers.requests.push(request);
           const rejected = headers[":path"] === `/3/device/${REJECTED_DEVICE}`;
-          queueMicrotask(() => {
+          queueMicrotask(async () => {
+            try {
+              await beforeApnsResponse?.(request, peers);
+            } catch (error) {
+              stream.emit("error", error);
+              return;
+            }
             stream.emit("response", { ":status": rejected ? 400 : 200 });
             if (rejected) stream.emit("data", JSON.stringify({ reason: "BadDeviceToken" }));
             stream.emit("end");

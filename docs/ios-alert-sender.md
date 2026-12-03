@@ -1,6 +1,11 @@
-# iOS alert sender (development pilot)
+# iOS alert sender
 
-`scripts/ios-alert-sender.mjs` sends a push alert to an iPhone or iPad when a pi-web session becomes unread or needs an answer, even while the app is suspended. It is an optional development tool: it submits to Apple's development sandbox (`api.sandbox.push.apple.com`) unless its config [chooses production](#apns-environment), and pi-web neither installs nor starts it.
+`pi-web-ios-alert-sender` (`scripts/ios-alert-sender.mjs`) sends a push alert to an iPhone or iPad when a pi-web session becomes unread or needs an answer, even while the app is suspended. It is optional: the package installs the command, but pi-web never configures or starts it. It submits to Apple's development sandbox (`api.sandbox.push.apple.com`) unless its config [chooses production](#apns-environment).
+
+The sender learns its recipients in one of two ways:
+
+- **Automatic enrollment** (recommended): the app enrolls itself through the `native-ios-push` pi-web plugin, and the sender reads the plugin's enrollment file. See [Automatic enrollment](#automatic-enrollment).
+- **Manual token file**: you copy each device's pairing line into a file. This remains for existing configs and tests.
 
 So far it has been verified only against synthetic fixtures with fake pi-web, fake APNs, and throwaway keys. Delivery through Apple's sandbox or production service to a device has not been tested.
 
@@ -51,7 +56,7 @@ The ID goes only to the device it is listed with. A device listed by token alone
 Keep these files in a private directory outside the repository, readable only by you (`chmod 600`). The sender refuses a key or token file with any group or other permissions.
 
 - **APNs key**: the `.p8` file Apple issued.
-- **Device tokens**: one device per line, copied from the app: its hex token, optionally followed by a space and a [connection ID](#connection-ids). Blank lines and lines starting with `#` are ignored. The file is read again whenever alerts are sent, so edits apply without a restart. Logs refer to tokens by position (`device 2`), never by value.
+- **Device tokens** (manual mode only): one device per line, copied from the app: its hex token, optionally followed by a space and a [connection ID](#connection-ids). Blank lines and lines starting with `#` are ignored. The file is read again whenever alerts are sent, so edits apply without a restart. Logs refer to tokens by position (`device 2`), never by value.
 - **Config**: relative paths resolve against the config file's directory. The sender creates the state file.
 
 ```json
@@ -88,13 +93,52 @@ The optional `sessionId` field limits alerts to one session. With it, the sender
 
 The TestFlight pilot's config sets `sessionId` to its one designated session and uses a state file of its own. Logs never name the session.
 
-Run it from a pi-web checkout and stop it with Ctrl-C:
+Run the installed command, or `node scripts/ios-alert-sender.mjs` from a pi-web checkout, and stop it with Ctrl-C:
 
 ```sh
-node scripts/ios-alert-sender.mjs ~/.config/pi-web-ios-alerts/config.json
+pi-web-ios-alert-sender ~/.config/pi-web-ios-alerts/config.json
 ```
 
 Logs report connections and per-device submission results, including Apple's rejection reason. They contain no tokens, connection IDs, key identifiers or session IDs. A submitted request means only that Apple accepted it; APNs can still delay or drop the alert.
+
+## Automatic enrollment
+
+With the `native-ios-push` plugin enabled on the server, a PiNative build that supports automatic enrollment enrolls each device that has **Notify me about sessions** on, for each of its signed-in connections to this server, and withdraws it on opt-out, sign-out and removal. The plugin keeps one owner-only file of enrolled devices; the sender reads it and never writes it.
+
+1. The plugin lives in the dotfiles repository at `pi/pi-web-plugins/native-ios-push/`, whose installer links it into `$PI_WEB_DATA_DIR/plugins/native-ios-push` (by default `~/.pi-web/plugins`). Installing it does nothing on its own. On this host only, set `PI_WEB_NATIVE_IOS_PUSH=1` in the session-daemon service environment and enable the plugin in the host's pi-web config (`~/.config/pi-web/config.json`, or `$PI_WEB_CONFIG`):
+
+   ```json
+   { "plugins": { "native-ios-push": { "enabled": true } } }
+   ```
+
+   Do not change the global installer or shared daemon configuration. Restart this host's session daemon, which interrupts active sessions. Without both settings the server's manifest advertises no paired request capability, requests answer `409 inactive-plugin`, and the app sends no token.
+2. Point the sender at the plugin's file with `registrationFile` instead of `deviceTokenFile`, and name the APNs environment of the app builds that enroll; TestFlight and App Store builds use `"production"`:
+
+   ```json
+   {
+     "piWebUrl": "http://127.0.0.1:8504",
+     "machine": "local",
+     "bundleId": "<iOS bundle ID>",
+     "teamId": "<Team ID>",
+     "keyId": "<Key ID>",
+     "keyFile": "AuthKey.p8",
+     "registrationFile": "/home/<user>/.pi-web/plugin-data/native-ios-push/registrations.json",
+     "apnsEnvironment": "production",
+     "stateFile": "state.json"
+   }
+   ```
+
+   The file is `$PI_WEB_DATA_DIR/plugin-data/native-ios-push/registrations.json`. It must be distinct from the sender's writable `stateFile`. A config that sets both `deviceTokenFile` and `registrationFile`, or `registrationFile` without `apnsEnvironment`, stops the sender before it connects.
+
+The file is `{"version":1,"devices":[{"token","connection","expiresAt"}]}`: at most 64 devices, each a lowercase hex token of 1 to 100 bytes, a [connection ID](#connection-ids), and an expiry in milliseconds since the epoch. Tokens and connection IDs are each unique. The plugin's `README.md` is the reference for the format and for the plugin's requests.
+
+- Every enrolled device gets every alert, with its connection ID. A device is enrolled while the sender's clock is before its `expiresAt`. Each enrollment sets the expiry to 30 days from the server's clock, and the app enrolls again when it is used, so a device that stops using this server, or could not withdraw, stops receiving alerts within 30 days.
+- The file is read again for each alert, live or catch-up. The sender checks expiry immediately before each APNs request. If the file is missing or no devices are enrolled, nothing is sent, and the log says `no enrolled devices for N alert(s)`.
+- A file that is not exactly this format, or is readable by group or others, stops the sender at start and, while running, withholds alerts with a log line that quotes none of its content. The sender never repairs or replaces it.
+
+### Who can enroll
+
+pi-web has no user accounts, and the plugin sees no caller identity. Anyone who can reach this server's API can enroll a device and then receives an alert, naming only the machine and session IDs, for every session on the server. Enable the plugin only on a server whose whole origin is behind an authenticating proxy, such as Cloudflare Access, allowing only the people who may use the server, and reject direct connections that bypass it. Host and Origin header checks are not authentication. The sender itself connects only to the loopback address.
 
 ## Connection IDs
 
@@ -153,7 +197,7 @@ The pilot runs one sender for one machine, normally `local`. It reads the machin
 
 ## Tests
 
-`scripts/ios-alert-sender.test.mjs` drives the sender with fake pi-web socket and HTTP peers, a fake HTTP/2 peer and a generated key. It checks the exact request path, headers, signed provider token and payload, including the exact payload bytes with and without a connection ID; the APNs host for each `apnsEnvironment` and the refusal of any other value before a connection; that a `sessionId` keeps other sessions' live and catch-up alerts from reaching APNs while state still advances, and the refusal of an invalid one before a connection; device token file validation; completion ordering, manual marks, question edges, epoch and catalog resets; and catch-up after a restart, a late daemon subscription or a failed catalog read. It never contacts pi-web, Apple or the network.
+`scripts/ios-alert-sender.test.mjs` drives the sender with fake pi-web socket and HTTP peers, a fake HTTP/2 peer and a generated key. For automatic enrollment it checks fan-out to every enrolled device with its connection ID, the expiry boundary live and in catch-up, a missing or empty file, refusal of malformed, oversized and exposed files at start and while running, the config rules for `registrationFile`, and that the installed command runs through a symlink. It also checks the exact request path, headers, signed provider token and payload, including the exact payload bytes with and without a connection ID; the APNs host for each `apnsEnvironment` and the refusal of any other value before a connection; that a `sessionId` keeps other sessions' live and catch-up alerts from reaching APNs while state still advances, and the refusal of an invalid one before a connection; device token file validation; completion ordering, manual marks, question edges, epoch and catalog resets; and catch-up after a restart, a late daemon subscription or a failed catalog read. It never contacts pi-web, Apple or the network.
 
 ```sh
 npm test -- scripts/ios-alert-sender.test.mjs
