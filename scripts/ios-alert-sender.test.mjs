@@ -1,6 +1,6 @@
 import { generateKeyPairSync, verify } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -296,6 +296,80 @@ it("refuses an APNs environment other than sandbox or production before connecti
   for (const apnsEnvironment of ["Production", "development", "", "https://api.push.apple.com", "https://apns.example.com", null, true]) {
     await writeConfig({ apnsEnvironment });
     await expect(startIosAlertSender(configPath, peers.deps)).rejects.toThrow(new Error('Config field apnsEnvironment must be "sandbox" or "production"'));
+  }
+  expect(peers.sockets).toEqual([]);
+  expect(peers.fetches).toEqual([]);
+  expect(peers.connections).toEqual([]);
+});
+
+it("submits only the selected session's alerts, live and after a reconnect, while state still advances for every session", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    await writeConfig({ sessionId: "session-pilot" });
+    const { peers, sender, socket } = await startSender({ catalog: unreadCatalog("catalog-1", [["session-other", 1]]) });
+    socket.open();
+    socket.receive(
+      joinFrame(),
+      unreadEvent("session-other", 2),
+      unreadEvent("session-pilot", 3),
+      machineStatus("epoch-1", { "session-other": QUESTION }),
+      machineStatus("epoch-1", { "session-other": QUESTION, "session-pilot": QUESTION }),
+      machineStatus("epoch-1", {}),
+    );
+    await vi.waitFor(() => { expect(acceptedAlerts(peers)).toEqual(["unread:session-pilot", "question:session-pilot"]); });
+
+    // While disconnected both sessions get newer markers and ask again; the reconnect catches up on both.
+    peers.catalog = unreadCatalog("catalog-1", [["session-other", 4], ["session-pilot", 5], ["session-other", 6]]);
+    socket.close();
+    vi.advanceTimersByTime(5_000);
+    const reconnected = peers.sockets[1];
+    reconnected.open();
+    reconnected.receive(
+      machineStatus("epoch-1", { "session-other": QUESTION, "session-pilot": QUESTION }),
+      unreadEvent("session-pilot", 7),
+      unreadEvent("session-other", 8),
+    );
+    await sender.stop();
+
+    expect(peers.fetches).toHaveLength(2);
+    expect(acceptedAlerts(peers)).toEqual([
+      "unread:session-pilot", "question:session-pilot", "unread:session-pilot", "question:session-pilot", "unread:session-pilot",
+    ]);
+    expect(peers.requests.map(({ body }) => body.session)).toEqual(Array(10).fill("session-pilot"));
+    const state = JSON.parse(await readFile(join(directory, "state.json"), "utf8"));
+    expect(state.unread).toEqual({ catalogId: "catalog-1", completionOrder: 8 });
+    expect(state.questions).toEqual({ epochId: "epoch-1", sessions: ["session-other", "session-pilot"] });
+    const logged = peers.logs.join("\n");
+    for (const identifier of ["session-pilot", "session-other"]) expect(logged).not.toContain(identifier);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("never opens an APNs stream for alerts outside the selected session, live or in catch-up after a restart", async () => {
+  await writeConfig({ sessionId: "session-pilot" });
+  let run = await startSender({ catalog: unreadCatalog("catalog-1", [["session-other", 1]]) });
+  run.socket.open();
+  run.socket.receive(joinFrame(), unreadEvent("session-other", 2), machineStatus("epoch-1", { "session-other": QUESTION }));
+  await run.sender.stop();
+  expect(run.peers.connections).toEqual([]);
+  expect(run.peers.requests).toEqual([]);
+
+  run = await startSender({ catalog: unreadCatalog("catalog-1", [["session-other", 3]]) });
+  run.socket.open();
+  run.socket.receive(machineStatus("epoch-1", { "session-other": QUESTION, "session-pilot-2": QUESTION }), unreadEvent("session-other", 4));
+  await run.sender.stop();
+  expect(run.peers.fetches).toHaveLength(1);
+  expect(run.peers.connections).toEqual([]);
+  expect(run.peers.requests).toEqual([]);
+  expect(run.peers.logs).toEqual(["connected to pi-web events"]);
+});
+
+it("refuses a session selector that is not a non-empty string before connecting to anything", async () => {
+  const peers = fakePeers();
+  for (const sessionId of ["", null, 7, true, ["session-pilot"], { id: "session-pilot" }]) {
+    await writeConfig({ sessionId });
+    await expect(startIosAlertSender(configPath, peers.deps)).rejects.toThrow(new Error("Config field sessionId must be a non-empty string"));
   }
   expect(peers.sockets).toEqual([]);
   expect(peers.fetches).toEqual([]);
