@@ -267,6 +267,41 @@ it("refuses a non-loopback pi-web URL and a key file readable by others", async 
   expect(peers.sockets).toEqual([]);
 });
 
+it("submits identical requests to the APNs origin the config names, sandbox unless production is chosen", async () => {
+  await writeFile(join(directory, "device-tokens.txt"), `${ACCEPTED_DEVICE} conn-1\n${REJECTED_DEVICE}\n`);
+  const submitted = {};
+  for (const apnsEnvironment of [undefined, "sandbox", "production"]) {
+    await writeConfig({ apnsEnvironment, stateFile: `${String(apnsEnvironment)}-state.json` });
+    const { peers, sender, socket } = await startSender();
+    socket.open();
+    socket.receive(joinFrame(), unreadEvent("session-1", 1));
+    await sender.stop();
+    expect(peers.connections).toHaveLength(1);
+    submitted[String(apnsEnvironment)] = peers.requests.map(({ origin, headers: { authorization, ...headers }, bodyText }) => ({ origin, headers, bodyText }));
+  }
+
+  const legacyPayload = '{"aps":{"alert":{"title":"A session is unread"}},"machine":"local","session":"session-1","kind":"unread"';
+  const requests = (origin) => [
+    { origin, headers: expect.objectContaining({ ":path": `/3/device/${ACCEPTED_DEVICE}`, "apns-topic": BUNDLE_ID }), bodyText: `${legacyPayload},"connection":"conn-1"}` },
+    { origin, headers: expect.objectContaining({ ":path": `/3/device/${REJECTED_DEVICE}`, "apns-topic": BUNDLE_ID }), bodyText: `${legacyPayload}}` },
+  ];
+  expect(submitted.undefined).toEqual(requests("https://api.sandbox.push.apple.com"));
+  expect(submitted.sandbox).toEqual(submitted.undefined);
+  expect(submitted.production).toEqual(requests("https://api.push.apple.com"));
+  expect(submitted.production.map(({ headers }) => headers)).toEqual(submitted.sandbox.map(({ headers }) => headers));
+});
+
+it("refuses an APNs environment other than sandbox or production before connecting to anything", async () => {
+  const peers = fakePeers();
+  for (const apnsEnvironment of ["Production", "development", "", "https://api.push.apple.com", "https://apns.example.com", null, true]) {
+    await writeConfig({ apnsEnvironment });
+    await expect(startIosAlertSender(configPath, peers.deps)).rejects.toThrow(new Error('Config field apnsEnvironment must be "sandbox" or "production"'));
+  }
+  expect(peers.sockets).toEqual([]);
+  expect(peers.fetches).toEqual([]);
+  expect(peers.connections).toEqual([]);
+});
+
 function writeConfig(overrides = {}) {
   return writeFile(configPath, JSON.stringify({
     piWebUrl: "http://127.0.0.1:8504",
@@ -289,7 +324,7 @@ async function startSender(options) {
 
 /** Fake pi-web socket and HTTP peers plus an APNs HTTP/2 peer that rejects one device. */
 function fakePeers({ catalog = unreadCatalog("catalog-1", []), catalogStatus = 200 } = {}) {
-  const peers = { sockets: [], fetches: [], catalog, requests: [], logs: [], time: START_TIME };
+  const peers = { sockets: [], fetches: [], connections: [], catalog, requests: [], logs: [], time: START_TIME };
   class FakeWebSocket {
     binaryType = "blob";
 
@@ -326,6 +361,7 @@ function fakePeers({ catalog = unreadCatalog("catalog-1", []), catalogStatus = 2
       return { ok: catalogStatus === 200, status: catalogStatus, text: async () => body };
     },
     connectHttp2: (origin) => {
+      peers.connections.push(origin);
       const session = Object.assign(new EventEmitter(), { closed: false, destroyed: false });
       session.close = () => { session.closed = true; };
       session.request = (headers) => {
