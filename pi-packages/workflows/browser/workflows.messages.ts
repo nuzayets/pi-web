@@ -57,6 +57,7 @@ export default {
   start: text("Start conversation", "Agent mode submit button"),
   starting: text("Starting a new conversation…", "Dispatch in progress"),
   started: text("Conversation started in the main workspace.", "Dispatch succeeded without navigation"),
+  rejected: text("No conversation was started. Correct the details and try again.", "Dispatch was refused before starting a conversation; the draft stays editable"),
   uncertain: text("Dispatch could not be confirmed.", "Dispatch outcome unknown; no automatic retry"),
   checkSessions: text<{ error: string }>("{error} Check Sessions before trying again; a conversation may already have started.", "Uncertain dispatch recovery; backend error remains unchanged"),
   workspace: text<{ path: string }>("Main workspace: {path}", "Prepared workspace location; path remains unchanged"),

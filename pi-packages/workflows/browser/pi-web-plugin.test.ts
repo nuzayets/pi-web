@@ -213,6 +213,57 @@ describe("Workflows worktree dialog", () => {
     expect(target.request).toHaveBeenCalledTimes(2);
   });
 
+  it("keeps the draft editable after a definite rejection and dispatches the corrected retry", async () => {
+    const request = vi.fn<(operation: string, input: JsonValue, options?: PluginPeerRequestOptions) => Promise<JsonValue>>()
+      .mockResolvedValueOnce(prepared)
+      .mockResolvedValueOnce({ rejected: "Git command failed (128): fatal: Needed a single revision" })
+      .mockResolvedValueOnce({ workspaceId: "main-tree", sessionId: "fresh-session" });
+    const target = setup(request);
+    await open(target);
+    const base = control("#starting-point", HTMLInputElement);
+    const description = control("#description", HTMLTextAreaElement);
+    base.value = "missing-branch";
+    description.value = "My long typed draft";
+    submit();
+    await vi.waitFor(() => { expect(control("#status", Element).textContent).toBe("No conversation was started. Correct the details and try again."); });
+    expect(control("#error", HTMLElement).hidden).toBe(false);
+    expect(control("#error", Element).textContent).toBe("Git command failed (128): fatal: Needed a single revision");
+    expect(control("#agent-fields", HTMLFieldSetElement).disabled).toBe(false);
+    expect(control("button[type=submit]", HTMLButtonElement).disabled).toBe(false);
+    expect(control("#cancel", Element).textContent).toBe("Cancel");
+    expect(base.value).toBe("missing-branch");
+    expect(description.value).toBe("My long typed draft");
+    expect(root().activeElement).toBe(base);
+    control("#manual-mode", HTMLButtonElement).click();
+    expect(control("#status", Element).textContent).toBe("");
+    control("#agent-mode", HTMLButtonElement).click();
+    base.value = "main";
+    submit();
+    await vi.waitFor(() => { expect(control("#status", Element).textContent).toContain("Conversation started"); });
+    expect(request.mock.calls.map(([operation, input]) => [operation, input])).toEqual([
+      ["prepare", null],
+      ["dispatch", { base: "missing-branch", description: "My long typed draft" }],
+      ["dispatch", { base: "main", description: "My long typed draft" }],
+    ]);
+  });
+
+  it.each([
+    { rejected: "Invalid base", sessionId: "fresh-session" }, { rejected: "Invalid base", workspaceId: "main-tree" },
+    { rejected: "" }, { rejected: 1 }, { rejected: null },
+  ])("keeps a malformed or ambiguous rejection uncertain and locked: %j", async (result) => {
+    const target = setup(vi.fn((operation) => Promise.resolve(operation === "prepare" ? prepared : result)));
+    await open(target);
+    control("#description", HTMLTextAreaElement).value = "Fix login";
+    submit();
+    await vi.waitFor(() => { expect(control("#cancel", Element).textContent).toBe("Close"); });
+    expect(control("#status", Element).textContent).toBe("Dispatch could not be confirmed.");
+    expect(control("#error", Element).textContent).toBe("Invalid response from Workflows. Check Sessions before trying again; a conversation may already have started.");
+    expect(control("#agent-fields", HTMLFieldSetElement).disabled).toBe(true);
+    expect(control("button[type=submit]", HTMLButtonElement).hidden).toBe(true);
+    submit();
+    expect(target.request).toHaveBeenCalledTimes(2);
+  });
+
   it("uses the branch suggestions and configured parent even when manual creation is unavailable", async () => {
     const target = setup(vi.fn((operation) => Promise.resolve(operation === "prepare" ? { ...prepared, manual: null } : { workspaceId: "main-tree", sessionId: "fresh-session" })));
     const worktreeParent = "/configured parent/Project";
