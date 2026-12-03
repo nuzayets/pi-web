@@ -2,12 +2,17 @@
 
 `pi-web-ios-alert-sender` (`scripts/ios-alert-sender.mjs`) sends a push alert to an iPhone or iPad when a pi-web session becomes unread or needs an answer, even while the app is suspended. It is optional: the package installs the command, but pi-web never configures or starts it. It submits to Apple's development sandbox (`api.sandbox.push.apple.com`) unless its config [chooses production](#apns-environment).
 
+Normal setup is managed: the dotfiles updater provisions the APNs key and the sender's config and service on eligible hosts where the `native-ios-push` plugin is already linked. A keyless update does not opt in a new host. See the [managed setup guide](https://github.com/nuzayets/dotfiles/blob/main/pi/pi-web-plugins/native-ios-push/README.md). Each device then enrolls itself while it is signed in to the server and has **Notify me about sessions** on in PiNative. There are no credentials to copy by hand or extra per-device steps. The rest of this page describes what the sender does and the config it reads.
+
 The sender learns its recipients in one of two ways:
 
-- **Automatic enrollment** (recommended): the app enrolls itself through the `native-ios-push` pi-web plugin, and the sender reads the plugin's enrollment file. See [Automatic enrollment](#automatic-enrollment).
-- **Manual token file**: you copy each device's pairing line into a file. This remains for existing configs and tests.
+- **Automatic enrollment**, which the managed setup uses: the app enrolls itself through the plugin, and the sender reads the plugin's enrollment file. See [Automatic enrollment](#automatic-enrollment).
+- **Manual token file** (legacy): one line per device. It remains for older configs and tests. Current PiNative builds export no device tokens; see [Legacy manual pairing](#legacy-manual-pairing).
 
-So far it has been verified only against synthetic fixtures with fake pi-web, fake APNs, and throwaway keys. Delivery through Apple's sandbox or production service to a device has not been tested.
+## Verified so far
+
+- **Device delivery, one machine.** PiNative TestFlight build 0.1.0 (25) enrolled automatically with a managed single-machine sender. That sender delivered one unread alert through production APNs to an iPad and an iPhone, both in the background. Tapping the alert on the iPad opened that exact session. Cold launches, question alerts and catch-up after a restart have not been tried on a device.
+- **Gateway mode.** On a production gateway, the sender connected to every machine the gateway listed and kept the existing enrollments. Remote recipients, payloads and reconnects are verified only with the stubs under [Tests](#tests). No alert for a remote machine has been observed on a device.
 
 ## What it sends
 
@@ -51,12 +56,14 @@ The ID goes only to the device it is listed with. A device listed by token alone
 - pi-web's web/API server reachable at an `http://` loopback address (`127.0.0.1`, `localhost` or `[::1]`). The sender has no pi-web credentials and refuses other hosts, including redirects to them.
 - A build of the iOS app with the `aps-environment` entitlement, and an APNs auth key (`.p8` file, Key ID, Team ID) that Apple allows for that build's [environment](#apns-environment) and bundle ID. Obtaining these requires a paid Apple Developer account and happens outside this repository.
 
-## Set up
+## Manual configuration
+
+This is for running the sender by hand, for example in development. A managed server needs none of it.
 
 Keep these files in a private directory outside the repository, readable only by you (`chmod 600`). The sender refuses a key or token file with any group or other permissions.
 
 - **APNs key**: the `.p8` file Apple issued.
-- **Device tokens** (manual mode only): one device per line, copied from the app: its hex token, optionally followed by a space and a [connection ID](#connection-ids). Blank lines and lines starting with `#` are ignored. The file is read again whenever alerts are sent, so edits apply without a restart. Logs refer to tokens by position (`device 2`), never by value.
+- **Device tokens** (manual mode only): one device per line: its hex token, optionally followed by a space and a [connection ID](#connection-ids). Blank lines and lines starting with `#` are ignored. The file is read again whenever alerts are sent, so edits apply without a restart. Logs refer to tokens by position (`device 2`), never by value.
 - **Config**: relative paths resolve against the config file's directory. The sender creates the state file.
 
 ```json
@@ -85,13 +92,13 @@ Any other value, including a URL, stops the sender before it connects to pi-web 
 
 A device token works only in the environment of the build that registered it; Apple rejects it in the other one, typically with `BadDeviceToken`.
 
-For the PiNative TestFlight pilot, set `"apnsEnvironment": "production"` and use a production APNs key scoped to the app's bundle ID (the `bundleId` topic). On the device running the TestFlight build, open PiNative's **Notifications** settings, turn on **Notify me about sessions**, and allow notifications in iOS. Use **Share Pairing Line** for the intended server, identified by its address, to get the production device token and its connection ID. Put that line in the production sender's device token file, not in logs or chat. Keep the production sender's token and state files separate from the sandbox sender's.
+PiNative's TestFlight and App Store builds register production tokens, so their sender uses `"production"` and a production APNs key for the app's bundle ID (the `bundleId` topic). The managed config does both. A sandbox sender needs a state file of its own.
 
 ### Session selector
 
 The optional `sessionId` field limits alerts to one session. With it, the sender submits only alerts whose session ID equals the value exactly, from live events and from catch-up alike. Alerts for other sessions make no APNs request. The state file still records them as handled, so removing the field later does not replay them. Without the field, every session alerts as before. A value that is not a non-empty string stops the sender before it connects to pi-web or Apple.
 
-The TestFlight pilot's config sets `sessionId` to its one designated session and uses a state file of its own. Logs never name the session.
+The managed config sets no `sessionId`. Logs never name the session.
 
 Run the installed command, or `node scripts/ios-alert-sender.mjs` from a pi-web checkout, and stop it with Ctrl-C:
 
@@ -105,30 +112,13 @@ Logs report connections and per-device submission results, including Apple's rej
 
 With the `native-ios-push` plugin enabled on the server, a PiNative build that supports automatic enrollment enrolls each device that has **Notify me about sessions** on, for each of its signed-in connections to this server, and withdraws it on opt-out, sign-out and removal. The plugin keeps one owner-only file of enrolled devices; the sender reads it and never writes it.
 
-1. The plugin lives in the dotfiles repository at `pi/pi-web-plugins/native-ios-push/`, whose installer links it into `$PI_WEB_DATA_DIR/plugins/native-ios-push` (by default `~/.pi-web/plugins`). Installing it does nothing on its own. On this host only, set `PI_WEB_NATIVE_IOS_PUSH=1` in the session-daemon service environment and enable the plugin in the host's pi-web config (`~/.config/pi-web/config.json`, or `$PI_WEB_CONFIG`):
+The plugin accepts enrollments only while the sender is running and has initialized on the provisioned key and config. Setting `plugins.native-ios-push.enabled` to `false` in the host's pi-web config disables the plugin.
 
-   ```json
-   { "plugins": { "native-ios-push": { "enabled": true } } }
-   ```
+The sender uses `registrationFile` instead of `deviceTokenFile`. See the [gateway config example](#machines); the managed config uses `"machine": "local"` instead of `"machines": "gateway"` on older releases. TestFlight and App Store builds use `"apnsEnvironment": "production"`.
 
-   Do not change the global installer or shared daemon configuration. Restart this host's session daemon, which interrupts active sessions. Without both settings the server's manifest advertises no paired request capability, requests answer `409 inactive-plugin`, and the app sends no token.
-2. Point the sender at the plugin's file with `registrationFile` instead of `deviceTokenFile`, and name the APNs environment of the app builds that enroll; TestFlight and App Store builds use `"production"`:
+The file is `$PI_WEB_DATA_DIR/plugin-data/native-ios-push/registrations.json`. It must be distinct from the sender's writable `stateFile`. A config that sets both `deviceTokenFile` and `registrationFile`, or `registrationFile` without `apnsEnvironment`, stops the sender before it connects.
 
-   ```json
-   {
-     "piWebUrl": "http://127.0.0.1:8504",
-     "machine": "local",
-     "bundleId": "<iOS bundle ID>",
-     "teamId": "<Team ID>",
-     "keyId": "<Key ID>",
-     "keyFile": "AuthKey.p8",
-     "registrationFile": "/home/<user>/.pi-web/plugin-data/native-ios-push/registrations.json",
-     "apnsEnvironment": "production",
-     "stateFile": "state.json"
-   }
-   ```
-
-   The file is `$PI_WEB_DATA_DIR/plugin-data/native-ios-push/registrations.json`. It must be distinct from the sender's writable `stateFile`. A config that sets both `deviceTokenFile` and `registrationFile`, or `registrationFile` without `apnsEnvironment`, stops the sender before it connects.
+Earlier, the plugin was turned on by hand with `PI_WEB_NATIVE_IOS_PUSH=1` in the session daemon's environment. That variable no longer activates enrollment.
 
 The file is `{"version":1,"devices":[{"token","connection","expiresAt"}]}`: at most 64 devices, each a lowercase hex token of 1 to 100 bytes, a [connection ID](#connection-ids), and an expiry in milliseconds since the epoch. Tokens and connection IDs are each unique. The plugin's `README.md` is the reference for the format and for the plugin's requests.
 
@@ -142,14 +132,11 @@ pi-web has no user accounts, and the plugin sees no caller identity. Anyone who 
 
 ## Connection IDs
 
-The app can hold connections to several pi-web servers, whose machine and session IDs can coincide, such as `local`. A connection ID tells the app which of its connections an alert belongs to.
+The app can hold connections to several pi-web servers, whose machine and session IDs can coincide, such as `local`. A connection ID tells the app which of its connections an alert belongs to. It belongs to one connection on one device: replacing a connection's address in the app's Settings, or adding a connection again, gives it a new ID. With automatic enrollment the app sends the ID with its token and enrolls again under a new one, replacing the old record.
 
-For TestFlight, use **Share Pairing Line** as described under [APNs environment](#apns-environment). In the development launch workflow, `--development-push` makes the app write two owner-only files side by side in its container:
+### Legacy manual pairing
 
-- `development-push-token`: the device's hex token alone, as before;
-- `development-push-connections`: one `<connectionId> <address>` line per connection that gets pushes, with no token.
-
-To pair the device with this sender's pi-web, find the line in `development-push-connections` whose address is that server's. In the sender's device token file, write the hex token from `development-push-token`, a space, and that line's connection ID. Leave the address out: it only tells the lines apart, and the sender rejects anything after the connection ID. Do not paste the token or the address into logs or chat. Lines with and without a connection ID can share a file:
+This served the pilot before automatic enrollment, which PiNative has used since build 0.1.0 (25). Before it, development builds launched with `--development-push` wrote the token and their connection IDs into their container, and TestFlight build 0.1.0 (24) offered **Share Pairing Line** instead. Current builds export neither, so a manual token file only keeps such lines working. Lines with and without a connection ID can share a file:
 
 ```text
 # A device paired with its connection to this pi-web
@@ -168,11 +155,7 @@ These errors name line numbers only, never tokens or connection IDs. As before, 
 
 A bare `<hex>` line still works as before and never sends a connection ID, even if the device has one for this pi-web. The app opens a session from such an alert only while exactly one of its connections gets pushes.
 
-A device that receives alerts from several pi-web servers appears in each of their senders' files with the same token and, in each file, the connection ID of its connection to that server.
-
-### Re-pairing
-
-A connection ID belongs to one connection on one device. Replacing a connection's address in the app's Settings, or adding a connection again, gives it a new ID. On TestFlight, use **Share Pairing Line** again for the intended server and replace the old line in that server's sender token file. In the development launch workflow, relaunch with `--development-push`, find the server's address in the new `development-push-connections`, and replace the connection ID on the device's line. Other lines, bare-token lines and other senders' files stay as they are. Until the line is updated, the device still receives the alerts, but tapping one opens no session.
+A device that receives alerts from several pi-web servers appears in each of their senders' files with the same token and, in each file, the connection ID of its connection to that server. A line whose connection ID is out of date still receives the alerts, but tapping one opens no session.
 
 ## Restarts and reconnects
 
@@ -189,14 +172,14 @@ This is best-effort catch-up, not replay:
 - A restarted session daemon keeps its unread catalog, so unread catch-up still applies. It resets only the question baseline: questions already waiting when the sender reconnects produce no alert.
 - State is saved before submitting, so a crash can drop an alert. An alert can repeat only if saving the state failed, which is logged; the sender does not retry or queue alerts.
 
-A delivered banner stays on the device after the session is read elsewhere.
+The sender cannot recall a delivered notification. When PiNative 0.1.0 (26) or later becomes active or refreshes a connection while active, it checks delivered notifications that name a matching connection and removes only those it can confirm are handled. PiNative does not remove them while suspended.
 
 ## Machines
 
 A sender watches one machine, or every machine its pi-web gateway lists. Either way it reads the machine-scoped routes `/api/machines/<machine>/events` and `/api/machines/<machine>/sessions/unread` on the loopback pi-web, and puts the machine ID in every payload, so the app can tell machines apart.
 
-- **One machine.** `"machine": "<id>"`, normally `local`, as in the examples above. The optional [session selector](#session-selector) applies only here.
-- **Gateway.** `"machines": "gateway"` instead of `machine`. It covers the gateway's own `local` machine and every remote machine registered on it, with one sender, key and enrollment file on the gateway and nothing installed on the remote machines.
+- **One machine.** `"machine": "<id>"`, normally `local`, as in the examples above. This is the only mode of releases before gateway mode, and the managed config keeps it for them. The optional [session selector](#session-selector) applies only here.
+- **Gateway.** `"machines": "gateway"` instead of `machine`, which the managed config sets where the release supports it. It covers the gateway's own `local` machine and every remote machine registered on it, with one sender, key and enrollment file on the gateway and nothing installed on the remote machines.
 
 ```json
 {
@@ -215,12 +198,13 @@ A sender watches one machine, or every machine its pi-web gateway lists. Either 
 In gateway mode:
 
 - The sender watches `local` at once, as a one-machine sender does. It then reads `GET /api/machines?identity=cached` from the same loopback address, retrying every 5 seconds until the gateway answers. It starts the other listed feeds without waiting for remote display names. The gateway relays those machines' routes with the access it already has to them; the sender holds no credentials for them and never connects to their addresses.
-- The list is read once per start. A machine added to or removed from the gateway later is watched or dropped when the sender next restarts, not at an interval.
+- The list is read once per start. A machine added to or removed from the gateway later is watched or dropped when the sender next restarts, not at an interval. The managed updater restarts the sender with each PI WEB restart it makes; otherwise restart the sender's service.
+- A machine watched for the first time has no state, so its first catch-up only sets a baseline: unread entries and questions already pending then produce no alert. Nothing earlier is replayed.
 - Each alert carries the gateway's ID for the machine, the one the app uses on its connection to the gateway. Machines can share raw session IDs; the `machine` field tells them apart.
 - Each machine has its own connection, reconnects, catch-up and state, as described under [Restarts and reconnects](#restarts-and-reconnects). A machine that is unreachable or whose catch-up fails delays no other machine's alerts.
 - `local` keeps the configured `stateFile`, so a one-machine `local` sender switched to gateway mode keeps its state. Every other machine has a file of the same format beside it, with a digest of its exact ID before the extension. A machine whose state file cannot be read is logged and left unwatched until the next restart. Nothing deletes the file of a removed machine.
 - `sessionId` is refused, and so is a config that sets both `machine` and `machines`, or another `machines` value. List entries without an ID of 1 to 256 characters with no control characters, or whose ID is `.` or `..`, are skipped and counted in the log.
-- Log lines start with `machine <id>: ` so that machines can be told apart; they still name no session, token or connection.
+- Each machine's log lines start with `machine <id>: `. Discovery and the shared APNs connection log without it. No line names a session, token or connection.
 
 The module exports `GATEWAY_MACHINES` so that an installer can tell a sender with gateway mode from an older one. An older sender refuses a config without `machine`.
 
