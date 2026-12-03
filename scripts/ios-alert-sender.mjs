@@ -74,7 +74,9 @@ export async function startIosAlertSender(configPath, {
     } catch (error) {
       log(`could not save sender state: ${describeError(error)}`);
     }
-    if (decision.alerts.length > 0) await deliver(decision.alerts);
+    // The selector withholds only submission, so state still advances past other sessions' alerts.
+    const alerts = config.sessionId === undefined ? decision.alerts : decision.alerts.filter((alert) => alert.session === config.sessionId);
+    if (alerts.length > 0) await deliver(alerts);
   }
 
   async function deliver(alerts) {
@@ -324,8 +326,11 @@ async function loadConfig(configPath) {
   if (environment !== "sandbox" && environment !== "production") {
     throw new Error('Config field apnsEnvironment must be "sandbox" or "production"');
   }
+  // Optional so existing configs keep alerting for every session; when set, only exactly this session alerts.
+  const sessionId = config.sessionId === undefined ? undefined : text("sessionId");
   return {
     apnsOrigin: APNS_ORIGINS[environment],
+    sessionId,
     piWebUrl: text("piWebUrl"),
     machine: text("machine"),
     bundleId: text("bundleId"),
