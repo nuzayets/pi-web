@@ -87,6 +87,7 @@ describe("plugin delivery artifacts", () => {
       "plugin-api.d.ts", "server-plugin-api.d.ts", "dist/client/index.html",
       "examples/workspace-provider-plugin/package.json",
       "dist/pi-web-plugins/git/workspace-discovery-notify.cjs",
+      "scripts/ios-alert-sender.mjs",
     ]));
     expect(packagedFiles.some((path) => path.includes("/node_modules/") || /^examples\/[^/]+\/dist\//u.test(path))).toBe(false);
     expect(packagedFiles).not.toContain("dist/plugin-api/unstable.d.ts");

@@ -27,7 +27,8 @@
   "bin": {
     "pi-web": "dist/bin/pi-web.sh",
     "pi-web-server": "dist/bin/pi-web-server.sh",
-    "pi-web-sessiond": "dist/bin/pi-web-sessiond.sh"
+    "pi-web-sessiond": "dist/bin/pi-web-sessiond.sh",
+    "pi-web-ios-alert-sender": "scripts/ios-alert-sender.mjs"
   },
   "files": [
     "dist",
@@ -45,7 +46,8 @@
     "docs/config.md",
     "docs/assets",
     "plugin-api.d.ts",
-    "server-plugin-api.d.ts"
+    "server-plugin-api.d.ts",
+    "scripts/ios-alert-sender.mjs"
   ],
   "scripts": {
     "predev": "node -e \"require('node:fs').rmSync('dist/.plugins-ready', { force: true })\"",
