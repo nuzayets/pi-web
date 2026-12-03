@@ -1,6 +1,8 @@
-// Development pilot: turns one pi-web machine's unread and question signals into
-// generic alerts through Apple's APNs sandbox, or production when configured. See docs/ios-alert-sender.md.
+#!/usr/bin/env node
+// Turns one pi-web machine's unread and question signals into generic alerts through
+// Apple's APNs sandbox, or production when configured. See docs/ios-alert-sender.md.
 import { createPrivateKey, sign } from "node:crypto";
+import { realpathSync } from "node:fs";
 import { readFile, rename, stat, writeFile } from "node:fs/promises";
 import { connect as connectHttp2, constants as http2Constants } from "node:http2";
 import { dirname, resolve } from "node:path";
@@ -21,10 +23,14 @@ const ALERT_TITLES = { unread: "A session is unread", question: "A session needs
 const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]"]);
 // The app's persisted connection ID, compared case-sensitively by the app.
 const CONNECTION_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+// The enrollment file the native-ios-push plugin writes; its README in the user's dotfiles defines the format.
+const REGISTRATION_FORMAT_VERSION = 1;
+const REGISTRATION_MAX_DEVICES = 64;
+const REGISTERED_TOKEN_PATTERN = /^(?:[0-9a-f]{2}){1,100}$/;
 
 /**
  * @typedef {{ machine: string, session: string, kind: "unread" | "question" }} Alert
- * @typedef {{ deviceToken: string, connection?: string }} Recipient
+ * @typedef {{ deviceToken: string, connection?: string, expiresAt?: number }} Recipient
  * @typedef {{
  *   version: 1,
  *   machine: string,
@@ -51,7 +57,8 @@ export async function startIosAlertSender(configPath, {
   if (privateKey.asymmetricKeyType !== "ec" || privateKey.asymmetricKeyDetails?.namedCurve !== "prime256v1") {
     throw new Error("APNs key file must contain a P-256 (ES256) private key");
   }
-  await readRecipients(config.deviceTokenFile);
+  // Refuses a malformed recipient file before connecting, in either mode.
+  await recipientsNow();
   let state = await loadState(config.stateFile, config.machine);
   const apns = createApnsClient({ ...config, privateKey, connect, now, log });
 
@@ -79,21 +86,29 @@ export async function startIosAlertSender(configPath, {
     if (alerts.length > 0) await deliver(alerts);
   }
 
+  function recipientsNow() {
+    return config.registrationFile === undefined ? readRecipients(config.deviceTokenFile) : readRegistrations(config.registrationFile);
+  }
+
   async function deliver(alerts) {
     let recipients;
-    try {
-      recipients = await readRecipients(config.deviceTokenFile);
-    } catch (error) {
-      log(`skipped ${String(alerts.length)} alert(s): ${describeError(error)}`);
-      return;
-    }
-    for (const alert of alerts) {
+    let noDevices = 0;
+    for (const [alertIndex, alert] of alerts.entries()) {
+      try {
+        // Refresh enrollments between alerts, but keep the manual token file's batch behavior.
+        if (config.registrationFile !== undefined || recipients === undefined) recipients = await recipientsNow();
+      } catch (error) {
+        log(`skipped ${String(alerts.length - alertIndex)} alert(s): ${describeError(error)}`);
+        break;
+      }
       const payload = alertPayload(alert);
-      for (const [index, { deviceToken, connection }] of recipients.entries()) {
-        // Logs name devices by their position in the token file, never by token.
+      let attempted = false;
+      for (const [index, { deviceToken, connection, expiresAt }] of recipients.entries()) {
+        // Previous APNs sends may have taken this device past its expiry.
+        if (expiresAt !== undefined && now() >= expiresAt) continue;
+        attempted = true;
         const device = `device ${String(index + 1)}`;
         try {
-          // Only a recipient listed with a connection ID gets the field; others keep the original payload.
           const response = await apns.send(deviceToken, connection === undefined ? payload : { ...payload, connection });
           log(response.status === 200
             ? `submitted ${alert.kind} alert to ${device}`
@@ -102,7 +117,9 @@ export async function startIosAlertSender(configPath, {
           log(`APNs request for ${device} failed: ${describeError(error)}`);
         }
       }
+      if (!attempted) noDevices += 1;
     }
+    if (noDevices > 0) log(`no enrolled devices for ${String(noDevices)} alert(s)`);
   }
 
   /** Returns whether the unread watermark now reflects the current catalog. */
@@ -321,6 +338,14 @@ async function loadConfig(configPath) {
   if (!isRecord(config)) throw new Error("Alert sender config must be a JSON object");
   const text = (field) => requireText(config[field], `Config field ${field}`);
   const fileFromConfig = (field) => resolve(dirname(resolve(configPath)), text(field));
+  // Automatic enrollment replaces the manual token file; one sender never mixes the two.
+  if ((config.deviceTokenFile === undefined) === (config.registrationFile === undefined)) {
+    throw new Error("Config must set exactly one of deviceTokenFile and registrationFile");
+  }
+  // App builds enroll whatever environment they were signed for, so an automatic sender must name it.
+  if (config.registrationFile !== undefined && config.apnsEnvironment === undefined) {
+    throw new Error("Config field apnsEnvironment is required with registrationFile");
+  }
   // Optional so existing sandbox configs keep working unchanged.
   const environment = config.apnsEnvironment === undefined ? "sandbox" : config.apnsEnvironment;
   if (environment !== "sandbox" && environment !== "production") {
@@ -328,6 +353,9 @@ async function loadConfig(configPath) {
   }
   // Optional so existing configs keep alerting for every session; when set, only exactly this session alerts.
   const sessionId = config.sessionId === undefined ? undefined : text("sessionId");
+  const registrationFile = config.registrationFile === undefined ? undefined : fileFromConfig("registrationFile");
+  const stateFile = fileFromConfig("stateFile");
+  if (registrationFile === stateFile) throw new Error("Config fields registrationFile and stateFile must name different files");
   return {
     apnsOrigin: APNS_ORIGINS[environment],
     sessionId,
@@ -337,8 +365,9 @@ async function loadConfig(configPath) {
     teamId: text("teamId"),
     keyId: text("keyId"),
     keyFile: fileFromConfig("keyFile"),
-    deviceTokenFile: fileFromConfig("deviceTokenFile"),
-    stateFile: fileFromConfig("stateFile"),
+    deviceTokenFile: config.deviceTokenFile === undefined ? undefined : fileFromConfig("deviceTokenFile"),
+    registrationFile,
+    stateFile,
   };
 }
 
@@ -392,6 +421,39 @@ async function readRecipients(path) {
     recipients.push(connection === undefined ? { deviceToken } : { deviceToken, connection });
   }
   if (recipients.length === 0) throw new Error("Device token file lists no device tokens");
+  return recipients;
+}
+
+/**
+ * A missing enrollment file means none have enrolled yet; anything but the exact format refuses dispatch rather than guessing.
+ * Keep expiry on each recipient for the check at submission time. Errors quote no content.
+ * @returns {Promise<Recipient[]>}
+ */
+async function readRegistrations(path) {
+  let source;
+  try {
+    source = await readPrivateFile(path, "Registration file");
+  } catch (error) {
+    if (isRecord(error) && error.code === "ENOENT") return [];
+    throw error;
+  }
+  const registry = parseJson(source, "Registration file");
+  const malformed = () => new Error("Registration file is malformed");
+  if (!isRecord(registry) || Object.keys(registry).length !== 2 || registry.version !== REGISTRATION_FORMAT_VERSION) throw malformed();
+  if (!Array.isArray(registry.devices) || registry.devices.length > REGISTRATION_MAX_DEVICES) throw malformed();
+  const tokens = new Set();
+  const connections = new Set();
+  const recipients = [];
+  for (const device of registry.devices) {
+    if (!isRecord(device) || Object.keys(device).length !== 3) throw malformed();
+    const { token, connection, expiresAt } = device;
+    if (typeof token !== "string" || !REGISTERED_TOKEN_PATTERN.test(token) || tokens.has(token)) throw malformed();
+    if (typeof connection !== "string" || !CONNECTION_ID_PATTERN.test(connection) || connections.has(connection)) throw malformed();
+    if (!Number.isSafeInteger(expiresAt) || expiresAt <= 0) throw malformed();
+    tokens.add(token);
+    connections.add(connection);
+    recipients.push({ deviceToken: token, connection, expiresAt });
+  }
   return recipients;
 }
 
@@ -482,10 +544,11 @@ function describeError(error) {
   return error instanceof Error ? error.message : String(error);
 }
 
-if (process.argv[1] !== undefined && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
+// Installed as a package bin, argv[1] is a symlink to this file.
+if (process.argv[1] !== undefined && pathToFileURL(realpathSync(process.argv[1])).href === import.meta.url) {
   const configPath = process.argv[2];
   if (configPath === undefined) {
-    console.error("Usage: node scripts/ios-alert-sender.mjs <config.json>");
+    console.error("Usage: pi-web-ios-alert-sender <config.json>");
     process.exitCode = 2;
   } else {
     const sender = await startIosAlertSender(configPath);
