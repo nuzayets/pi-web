@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync, verify } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { chmod, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -381,8 +381,8 @@ it("refuses a session selector that is not a non-empty string before connecting 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 /** Writes the native-ios-push plugin's enrollment file and points an automatic production sender at it. */
-async function useRegistrations(devices, { file = "registrations.json", stateFile = "state.json" } = {}) {
-  if (devices !== undefined) await writeFile(join(directory, file), `${JSON.stringify({ version: 1, devices })}\n`, { mode: 0o600 });
+async function useRegistrations(devices, { file = "registrations.json", stateFile = "state.json", version = 1 } = {}) {
+  if (devices !== undefined) await writeFile(join(directory, file), `${JSON.stringify({ version, devices })}\n`, { mode: 0o600 });
   await writeConfig({ deviceTokenFile: undefined, registrationFile: file, apnsEnvironment: "production", stateFile });
 }
 
@@ -432,7 +432,7 @@ it("sends every alert to each enrolled device with its connection ID until its e
   await restarted.sender.stop();
   expect(restarted.peers.fetches).toHaveLength(1);
   expect(restarted.peers.connections).toEqual([]);
-  expect(restarted.peers.logs).toContain("no enrolled devices for 1 alert(s)");
+  expect(restarted.peers.logs).toContain("no enrolled devices take 1 alert(s)");
 });
 
 it("checks expiry during fan-out and reloads enrollments between alerts in one catch-up", async () => {
@@ -496,7 +496,7 @@ it("treats a missing or empty enrollment file as no devices", async () => {
     socket.receive(joinFrame(), unreadEvent("session-1", 1));
     await sender.stop();
     expect(peers.connections).toEqual([]);
-    expect(peers.logs).toContain("no enrolled devices for 1 alert(s)");
+    expect(peers.logs).toContain("no enrolled devices take 1 alert(s)");
   }
 });
 
@@ -505,7 +505,11 @@ it("refuses a malformed, oversized or exposed enrollment file at start and withh
   const peers = fakePeers();
   for (const [source, message] of [
     ["{", "Registration file is not valid JSON"],
-    [{ version: 2, devices: [] }, "Registration file is malformed"],
+    [{ version: 3, devices: [] }, "Registration file is malformed"],
+    [{ version: 2, devices: [device()] }, "Registration file is malformed"],
+    [{ version: 2, devices: [device({ kinds: ["finished"] })] }, "Registration file is malformed"],
+    [{ version: 2, devices: [device({ kinds: ["question", "question"] })] }, "Registration file is malformed"],
+    [{ version: 2, devices: [device({ kinds: [] })] }, "Registration file is malformed"],
     [{ version: 1, devices: [], extra: true }, "Registration file is malformed"],
     [{ version: 1, devices: [device({ token: ACCEPTED_DEVICE.toUpperCase() })] }, "Registration file is malformed"],
     [{ version: 1, devices: [device({ token: "ab".repeat(101) })] }, "Registration file is malformed"],
@@ -556,6 +560,94 @@ it("rejects a sender state path that resolves to the enrollment path even when n
   await expect(readFile(join(directory, "registrations.json"))).rejects.toMatchObject({ code: "ENOENT" });
 });
 
+it("sends each device only the kinds its connection chose, on every machine of a gateway, live and in catch-up", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const unreadOnly = "c3".repeat(32);
+    const legacy = "d4".repeat(32);
+    // The v2 roster makes both kinds explicit for registrations from older apps.
+    await useGateway({}, [
+      { token: ACCEPTED_DEVICE, connection: "conn-questions", expiresAt: START_TIME + DAY_MS, kinds: ["question"] },
+      { token: unreadOnly, connection: "conn-unread", expiresAt: START_TIME + DAY_MS, kinds: ["unread"] },
+      { token: legacy, connection: "conn-legacy", expiresAt: START_TIME + DAY_MS, kinds: ["unread", "question"] },
+    ], 2);
+    const { peers, sender, socket: local } = await startSender({
+      registry: [machineList("sputnik")],
+      catalogs: { local: unreadCatalog("catalog-1", [["kept", 1]]), sputnik: unreadCatalog("catalog-1", [["kept", 1]]) },
+    });
+    await vi.waitFor(() => { expect(peers.sockets).toHaveLength(2); });
+    const sputnik = machineSocket(peers, "sputnik");
+    for (const socket of [local, sputnik]) {
+      socket.open();
+      socket.receive(joinFrame(), unreadEvent("finished", 2), machineStatus("epoch-1", { asking: QUESTION }));
+    }
+    await vi.waitFor(() => { expect(peers.requests).toHaveLength(8); });
+    // Replay after a reconnect goes through the same choice.
+    sputnik.close();
+    peers.catalogs.sputnik = unreadCatalog("catalog-1", [["missed", 3]]);
+    await vi.advanceTimersByTimeAsync(5_000);
+    const reconnected = machineSocket(peers, "sputnik");
+    reconnected.open();
+    reconnected.receive(joinFrame());
+    await sender.stop();
+
+    const sent = (token) => peers.requests.filter(({ headers }) => headers[":path"] === `/3/device/${token}`).map(({ bodyText }) => bodyText).sort();
+    expect(sent(ACCEPTED_DEVICE)).toEqual([
+      gatewayPayload("local", "asking", "question", "conn-questions"),
+      gatewayPayload("sputnik", "asking", "question", "conn-questions"),
+    ].sort());
+    expect(sent(unreadOnly)).toEqual([
+      gatewayPayload("local", "finished", "unread", "conn-unread"),
+      gatewayPayload("sputnik", "finished", "unread", "conn-unread"),
+      gatewayPayload("sputnik", "missed", "unread", "conn-unread"),
+    ].sort());
+    expect(sent(legacy)).toEqual([
+      gatewayPayload("local", "asking", "question", "conn-legacy"),
+      gatewayPayload("local", "finished", "unread", "conn-legacy"),
+      gatewayPayload("sputnik", "asking", "question", "conn-legacy"),
+      gatewayPayload("sputnik", "finished", "unread", "conn-legacy"),
+      gatewayPayload("sputnik", "missed", "unread", "conn-legacy"),
+    ].sort());
+    expect(peers.requests).toHaveLength(10);
+    const logged = peers.logs.join("\n");
+    for (const identifier of ["conn-questions", "conn-unread", "conn-legacy"]) expect(logged).not.toContain(identifier);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each(["narrowed", "withdrawn", "rotated", "missing", "malformed"])("rechecks a %s roster after an earlier APNs submission", async (change) => {
+  const first = { token: ACCEPTED_DEVICE, connection: "conn-A", expiresAt: START_TIME + DAY_MS, kinds: ["unread"] };
+  const second = { ...first, token: REJECTED_DEVICE, connection: "conn-B" };
+  const file = join(directory, "registrations.json");
+  const newToken = "e5".repeat(32);
+  await useRegistrations([first, second], { version: 2 });
+  let run = await startSender();
+  run.socket.receive(joinFrame());
+  await run.sender.stop();
+
+  run = await startSender({
+    catalog: unreadCatalog("catalog-1", [["first", 1], ["second", 2]]),
+    async beforeApnsResponse({ body }) {
+      if (body.session !== "first") return;
+      if (change === "missing") return rm(file);
+      const devices = change === "withdrawn" ? [first] : [first, {
+        ...second,
+        token: change === "rotated" ? newToken : second.token,
+        kinds: change === "malformed" ? undefined : change === "rotated" ? ["unread"] : ["question"],
+      }];
+      await writeFile(`${file}.tmp`, JSON.stringify({ version: 2, devices }), { mode: 0o600 });
+      await rename(`${file}.tmp`, file);
+    },
+  });
+  run.socket.receive(joinFrame());
+  await run.sender.stop();
+  const expected = [[`/3/device/${ACCEPTED_DEVICE}`, "first"]];
+  if (!["missing", "malformed"].includes(change)) expected.push([`/3/device/${ACCEPTED_DEVICE}`, "second"]);
+  if (change === "rotated") expected.push([`/3/device/${newToken}`, "second"]);
+  expect(run.peers.requests.map(({ headers, body }) => [headers[":path"], body.session])).toEqual(expected);
+});
+
 const MACHINE_LIST_URL = "http://127.0.0.1:8504/api/machines?identity=cached";
 const LOCAL_MACHINE = { id: "local", name: "gateway", kind: "local", createdAt: "1970-01-01T00:00:00.000Z", updatedAt: "1970-01-01T00:00:00.000Z" };
 
@@ -568,8 +660,8 @@ function machineList(...remotes) {
   return { machines: [LOCAL_MACHINE, ...remotes.map(remoteMachine)] };
 }
 
-async function useGateway(overrides = {}, devices = [{ token: ACCEPTED_DEVICE, connection: "conn-gateway", expiresAt: START_TIME + DAY_MS }]) {
-  await writeFile(join(directory, "registrations.json"), JSON.stringify({ version: 1, devices }), { mode: 0o600 });
+async function useGateway(overrides = {}, devices = [{ token: ACCEPTED_DEVICE, connection: "conn-gateway", expiresAt: START_TIME + DAY_MS }], version = 1) {
+  await writeFile(join(directory, "registrations.json"), JSON.stringify({ version, devices }), { mode: 0o600 });
   await writeConfig({ machine: undefined, machines: "gateway", deviceTokenFile: undefined, registrationFile: "registrations.json", apnsEnvironment: "production", ...overrides });
 }
 

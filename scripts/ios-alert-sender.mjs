@@ -4,7 +4,7 @@
 // configured. See docs/ios-alert-sender.md.
 import { createHash, createPrivateKey, sign } from "node:crypto";
 import { realpathSync } from "node:fs";
-import { readFile, rename, stat, writeFile } from "node:fs/promises";
+import { open, readFile, rename, writeFile } from "node:fs/promises";
 import { connect as connectHttp2, constants as http2Constants } from "node:http2";
 import { dirname, join, parse, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -25,7 +25,8 @@ const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]"]);
 // The app's persisted connection ID, compared case-sensitively by the app.
 const CONNECTION_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 // The enrollment file the native-ios-push plugin writes; its README in the user's dotfiles defines the format.
-const REGISTRATION_FORMAT_VERSION = 1;
+const LEGACY_REGISTRATION_VERSION = 1;
+export const FILTERED_REGISTRATION_VERSION = 2;
 const REGISTRATION_MAX_DEVICES = 64;
 const REGISTERED_TOKEN_PATTERN = /^(?:[0-9a-f]{2}){1,100}$/;
 // The `machines` config value that watches every machine the gateway lists. Exported so an installer can
@@ -36,7 +37,7 @@ const MACHINE_ID_PATTERN = /^[^\p{Cc}]{1,256}$/u;
 
 /**
  * @typedef {{ machine: string, session: string, kind: "unread" | "question" }} Alert
- * @typedef {{ deviceToken: string, connection?: string, expiresAt?: number }} Recipient
+ * @typedef {{ deviceToken: string, connection?: string, expiresAt?: number, kinds?: string[] }} Recipient
  * @typedef {{
  *   version: 1,
  *   machine: string,
@@ -223,9 +224,24 @@ export async function startIosAlertSender(configPath, {
       }
       const payload = alertPayload(alert);
       let attempted = false;
-      for (const [index, { deviceToken, connection, expiresAt }] of recipients.entries()) {
-        // Previous APNs sends may have taken this device past its expiry.
+      for (const [index, original] of recipients.entries()) {
+        if (original.kinds !== undefined && !original.kinds.includes(alert.kind)) continue;
+        let recipient = original;
+        if (attempted && config.registrationFile !== undefined) {
+          // An earlier APNs await may have let the plugin withdraw, rotate or change this exact device.
+          try {
+            const current = (await recipientsNow()).find(({ deviceToken, connection }) =>
+              deviceToken === original.deviceToken && connection === original.connection);
+            if (current === undefined) continue;
+            recipient = current;
+          } catch (error) {
+            note(`skipped remaining recipients: ${describeError(error)}`);
+            return;
+          }
+        }
+        const { deviceToken, connection, expiresAt, kinds } = recipient;
         if (expiresAt !== undefined && now() >= expiresAt) continue;
+        if (kinds !== undefined && !kinds.includes(alert.kind)) continue;
         attempted = true;
         const device = `device ${String(index + 1)}`;
         try {
@@ -239,7 +255,7 @@ export async function startIosAlertSender(configPath, {
       }
       if (!attempted) noDevices += 1;
     }
-    if (noDevices > 0) note(`no enrolled devices for ${String(noDevices)} alert(s)`);
+    if (noDevices > 0) note(`no enrolled devices take ${String(noDevices)} alert(s)`);
   }
 
   return {
@@ -453,9 +469,13 @@ function machineUrls(base, machine) {
 }
 
 async function readPrivateFile(path, label) {
-  const info = await stat(path);
-  if ((info.mode & 0o077) !== 0) throw new Error(`${label} must be readable only by its owner (chmod 600)`);
-  return readFile(path, "utf8");
+  const file = await open(path, "r");
+  try {
+    if (((await file.stat()).mode & 0o077) !== 0) throw new Error(`${label} must be readable only by its owner (chmod 600)`);
+    return await file.readFile("utf8");
+  } finally {
+    await file.close();
+  }
 }
 
 /**
@@ -494,7 +514,7 @@ async function readRecipients(path) {
 
 /**
  * A missing enrollment file means none have enrolled yet; anything but the exact format refuses dispatch rather than guessing.
- * Keep expiry on each recipient for the check at submission time. Errors quote no content.
+ * Keep expiry and choices with their exact enrollment. Errors quote no content.
  * @returns {Promise<Recipient[]>}
  */
 async function readRegistrations(path) {
@@ -507,20 +527,26 @@ async function readRegistrations(path) {
   }
   const registry = parseJson(source, "Registration file");
   const malformed = () => new Error("Registration file is malformed");
-  if (!isRecord(registry) || Object.keys(registry).length !== 2 || registry.version !== REGISTRATION_FORMAT_VERSION) throw malformed();
+  if (!isRecord(registry) || Object.keys(registry).length !== 2) throw malformed();
+  const filtered = registry.version === FILTERED_REGISTRATION_VERSION;
+  if (!filtered && registry.version !== LEGACY_REGISTRATION_VERSION) throw malformed();
   if (!Array.isArray(registry.devices) || registry.devices.length > REGISTRATION_MAX_DEVICES) throw malformed();
   const tokens = new Set();
   const connections = new Set();
   const recipients = [];
   for (const device of registry.devices) {
-    if (!isRecord(device) || Object.keys(device).length !== 3) throw malformed();
-    const { token, connection, expiresAt } = device;
+    if (!isRecord(device) || Object.keys(device).length !== (filtered ? 4 : 3)) throw malformed();
+    const { token, connection, expiresAt, kinds } = device;
+    if (filtered && !(Array.isArray(kinds) && (
+      (kinds.length === 1 && (kinds[0] === "unread" || kinds[0] === "question")) ||
+      (kinds.length === 2 && kinds[0] === "unread" && kinds[1] === "question")
+    ))) throw malformed();
     if (typeof token !== "string" || !REGISTERED_TOKEN_PATTERN.test(token) || tokens.has(token)) throw malformed();
     if (typeof connection !== "string" || !CONNECTION_ID_PATTERN.test(connection) || connections.has(connection)) throw malformed();
     if (!Number.isSafeInteger(expiresAt) || expiresAt <= 0) throw malformed();
     tokens.add(token);
     connections.add(connection);
-    recipients.push({ deviceToken: token, connection, expiresAt });
+    recipients.push({ deviceToken: token, connection, expiresAt, kinds: filtered ? kinds : undefined });
   }
   return recipients;
 }
