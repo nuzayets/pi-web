@@ -82,6 +82,12 @@ A device token works only in the environment of the build that registered it; Ap
 
 For the PiNative TestFlight pilot, set `"apnsEnvironment": "production"` and use a production APNs key scoped to the app's bundle ID (the `bundleId` topic). On the device running the TestFlight build, open PiNative's **Notifications** settings, turn on **Notify me about sessions**, and allow notifications in iOS. Use **Share Pairing Line** for the intended server, identified by its address, to get the production device token and its connection ID. Put that line in the production sender's device token file, not in logs or chat. Keep the production sender's token and state files separate from the sandbox sender's.
 
+### Session selector
+
+The optional `sessionId` field limits alerts to one session. With it, the sender submits only alerts whose session ID equals the value exactly, from live events and from catch-up alike. Alerts for other sessions make no APNs request. The state file still records them as handled, so removing the field later does not replay them. Without the field, every session alerts as before. A value that is not a non-empty string stops the sender before it connects to pi-web or Apple.
+
+The TestFlight pilot's config sets `sessionId` to its one designated session and uses a state file of its own. Logs never name the session.
+
 Run it from a pi-web checkout and stop it with Ctrl-C:
 
 ```sh
@@ -147,7 +153,7 @@ The pilot runs one sender for one machine, normally `local`. It reads the machin
 
 ## Tests
 
-`scripts/ios-alert-sender.test.mjs` drives the sender with fake pi-web socket and HTTP peers, a fake HTTP/2 peer and a generated key. It checks the exact request path, headers, signed provider token and payload, including the exact payload bytes with and without a connection ID; the APNs host for each `apnsEnvironment` and the refusal of any other value before a connection; device token file validation; completion ordering, manual marks, question edges, epoch and catalog resets; and catch-up after a restart, a late daemon subscription or a failed catalog read. It never contacts pi-web, Apple or the network.
+`scripts/ios-alert-sender.test.mjs` drives the sender with fake pi-web socket and HTTP peers, a fake HTTP/2 peer and a generated key. It checks the exact request path, headers, signed provider token and payload, including the exact payload bytes with and without a connection ID; the APNs host for each `apnsEnvironment` and the refusal of any other value before a connection; that a `sessionId` keeps other sessions' live and catch-up alerts from reaching APNs while state still advances, and the refusal of an invalid one before a connection; device token file validation; completion ordering, manual marks, question edges, epoch and catalog resets; and catch-up after a restart, a late daemon subscription or a failed catalog read. It never contacts pi-web, Apple or the network.
 
 ```sh
 npm test -- scripts/ios-alert-sender.test.mjs
