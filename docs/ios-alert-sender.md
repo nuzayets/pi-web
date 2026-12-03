@@ -138,7 +138,7 @@ The file is `{"version":1,"devices":[{"token","connection","expiresAt"}]}`: at m
 
 ### Who can enroll
 
-pi-web has no user accounts, and the plugin sees no caller identity. Anyone who can reach this server's API can enroll a device and then receives an alert, naming only the machine and session IDs, for every session on the server. Enable the plugin only on a server whose whole origin is behind an authenticating proxy, such as Cloudflare Access, allowing only the people who may use the server, and reject direct connections that bypass it. Host and Origin header checks are not authentication. The sender itself connects only to the loopback address.
+pi-web has no user accounts, and the plugin sees no caller identity. Anyone who can reach this server's API can enroll a device and then receives an alert, naming only the machine and session IDs, for every session on the server, and with [`"machines": "gateway"`](#machines) on every machine it routes to. Enable the plugin only on a server whose whole origin is behind an authenticating proxy, such as Cloudflare Access, allowing only the people who may use the server, and reject direct connections that bypass it. Host and Origin header checks are not authentication. The sender itself connects only to the loopback address.
 
 ## Connection IDs
 
@@ -193,11 +193,40 @@ A delivered banner stays on the device after the session is read elsewhere.
 
 ## Machines
 
-The pilot runs one sender for one machine, normally `local`. It reads the machine-scoped routes `/api/machines/<machine>/events` and `/api/machines/<machine>/sessions/unread` and puts the machine ID in every payload, so the app can tell machines apart. Another machine could later get its own sender with its own config and state file, through the same loopback pi-web. Federated machines have not been tested.
+A sender watches one machine, or every machine its pi-web gateway lists. Either way it reads the machine-scoped routes `/api/machines/<machine>/events` and `/api/machines/<machine>/sessions/unread` on the loopback pi-web, and puts the machine ID in every payload, so the app can tell machines apart.
+
+- **One machine.** `"machine": "<id>"`, normally `local`, as in the examples above. The optional [session selector](#session-selector) applies only here.
+- **Gateway.** `"machines": "gateway"` instead of `machine`. It covers the gateway's own `local` machine and every remote machine registered on it, with one sender, key and enrollment file on the gateway and nothing installed on the remote machines.
+
+```json
+{
+  "piWebUrl": "http://127.0.0.1:8504",
+  "machines": "gateway",
+  "bundleId": "<iOS bundle ID>",
+  "teamId": "<Team ID>",
+  "keyId": "<Key ID>",
+  "keyFile": "AuthKey.p8",
+  "registrationFile": "/home/<user>/.pi-web/plugin-data/native-ios-push/registrations.json",
+  "apnsEnvironment": "production",
+  "stateFile": "state.json"
+}
+```
+
+In gateway mode:
+
+- The sender watches `local` at once, as a one-machine sender does. It then reads `GET /api/machines?identity=cached` from the same loopback address, retrying every 5 seconds until the gateway answers. It starts the other listed feeds without waiting for remote display names. The gateway relays those machines' routes with the access it already has to them; the sender holds no credentials for them and never connects to their addresses.
+- The list is read once per start. A machine added to or removed from the gateway later is watched or dropped when the sender next restarts, not at an interval.
+- Each alert carries the gateway's ID for the machine, the one the app uses on its connection to the gateway. Machines can share raw session IDs; the `machine` field tells them apart.
+- Each machine has its own connection, reconnects, catch-up and state, as described under [Restarts and reconnects](#restarts-and-reconnects). A machine that is unreachable or whose catch-up fails delays no other machine's alerts.
+- `local` keeps the configured `stateFile`, so a one-machine `local` sender switched to gateway mode keeps its state. Every other machine has a file of the same format beside it, with a digest of its exact ID before the extension. A machine whose state file cannot be read is logged and left unwatched until the next restart. Nothing deletes the file of a removed machine.
+- `sessionId` is refused, and so is a config that sets both `machine` and `machines`, or another `machines` value. List entries without an ID of 1 to 256 characters with no control characters, or whose ID is `.` or `..`, are skipped and counted in the log.
+- Log lines start with `machine <id>: ` so that machines can be told apart; they still name no session, token or connection.
+
+The module exports `GATEWAY_MACHINES` so that an installer can tell a sender with gateway mode from an older one. An older sender refuses a config without `machine`.
 
 ## Tests
 
-`scripts/ios-alert-sender.test.mjs` drives the sender with fake pi-web socket and HTTP peers, a fake HTTP/2 peer and a generated key. For automatic enrollment it checks fan-out to every enrolled device with its connection ID, the expiry boundary live and in catch-up, a missing or empty file, refusal of malformed, oversized and exposed files at start and while running, the config rules for `registrationFile`, and that the installed command runs through a symlink. It also checks the exact request path, headers, signed provider token and payload, including the exact payload bytes with and without a connection ID; the APNs host for each `apnsEnvironment` and the refusal of any other value before a connection; that a `sessionId` keeps other sessions' live and catch-up alerts from reaching APNs while state still advances, and the refusal of an invalid one before a connection; device token file validation; completion ordering, manual marks, question edges, epoch and catalog resets; and catch-up after a restart, a late daemon subscription or a failed catalog read. It never contacts pi-web, Apple or the network.
+`scripts/ios-alert-sender.test.mjs` drives the sender with fake pi-web socket and HTTP peers, a fake HTTP/2 peer and a generated key. For automatic enrollment it checks fan-out to every enrolled device with its connection ID, the expiry boundary live and in catch-up, a missing or empty file, refusal of malformed, oversized and exposed files at start and while running, the config rules for `registrationFile`, and that the installed command runs through a symlink. It also checks the exact request path, headers, signed provider token and payload, including the exact payload bytes with and without a connection ID; the APNs host for each `apnsEnvironment` and the refusal of any other value before a connection; that a `sessionId` keeps other sessions' live and catch-up alerts from reaching APNs while state still advances, and the refusal of an invalid one before a connection; gateway mode with cached discovery that fails before it answers, invalid route IDs skipped, exact machine IDs and per-device payloads for local and two remotes sharing a raw session ID, isolated remote reconnect and catch-up, one machine's unreachable feed or unusable state file leaving the others watched, separate checkpoints for case-distinct IDs, the local state file kept across the switch, per-machine catch-up after restart, config rules, and feed shutdown while discovery is still pending or waiting to retry; device token file validation; completion ordering, manual marks, question edges, epoch and catalog resets; and catch-up after a restart, a late daemon subscription or a failed catalog read. It never contacts pi-web, Apple or the network.
 
 ```sh
 npm test -- scripts/ios-alert-sender.test.mjs

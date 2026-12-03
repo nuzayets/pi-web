@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
-import { generateKeyPairSync, verify } from "node:crypto";
+import { createHash, generateKeyPairSync, verify } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { chmod, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -556,6 +556,231 @@ it("rejects a sender state path that resolves to the enrollment path even when n
   await expect(readFile(join(directory, "registrations.json"))).rejects.toMatchObject({ code: "ENOENT" });
 });
 
+const MACHINE_LIST_URL = "http://127.0.0.1:8504/api/machines?identity=cached";
+const LOCAL_MACHINE = { id: "local", name: "gateway", kind: "local", createdAt: "1970-01-01T00:00:00.000Z", updatedAt: "1970-01-01T00:00:00.000Z" };
+
+function remoteMachine(id) {
+  return { id, name: id, kind: "remote", baseUrl: `https://${id}.example.invalid`, createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z" };
+}
+
+/** The gateway's `GET /api/machines` body: its own machine first, then the remotes it routes to. */
+function machineList(...remotes) {
+  return { machines: [LOCAL_MACHINE, ...remotes.map(remoteMachine)] };
+}
+
+async function useGateway(overrides = {}, devices = [{ token: ACCEPTED_DEVICE, connection: "conn-gateway", expiresAt: START_TIME + DAY_MS }]) {
+  await writeFile(join(directory, "registrations.json"), JSON.stringify({ version: 1, devices }), { mode: 0o600 });
+  await writeConfig({ machine: undefined, machines: "gateway", deviceTokenFile: undefined, registrationFile: "registrations.json", apnsEnvironment: "production", ...overrides });
+}
+
+function gatewayPayload(machine, session, kind, connection = "conn-gateway") {
+  const title = kind === "unread" ? "A session is unread" : "A session needs you";
+  return `{"aps":{"alert":{"title":"${title}"}},"machine":"${machine}","session":"${session}","kind":"${kind}","connection":"${connection}"}`;
+}
+
+function sentPayloads(peers) {
+  return peers.requests.map(({ bodyText }) => bodyText).sort();
+}
+
+it("watches each machine the gateway lists on its own feed once discovery answers, keeping exact machine IDs apart", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const devices = [
+      { token: ACCEPTED_DEVICE, connection: "conn-gateway", expiresAt: START_TIME + DAY_MS },
+      { token: "c3".repeat(32), connection: "conn-other", expiresAt: START_TIME + DAY_MS },
+    ];
+    await useGateway({}, devices);
+    const { peers, sender, socket: local } = await startSender({
+      registry: [
+        new TypeError("fetch failed"),
+        { machines: [LOCAL_MACHINE, remoteMachine("sputnik"), remoteMachine("luna-7f3a"), { id: 7 }, { kind: "remote" }, { id: "." }, { id: ".." }, remoteMachine("sputnik")], pendingIdentityMachineIds: ["sputnik"] },
+      ],
+      catalogs: { local: unreadCatalog("catalog-1", [["shared", 2]]), sputnik: unreadCatalog("catalog-1", []), "luna-7f3a": unreadCatalog("catalog-9", []) },
+    });
+    // The gateway's own machine is watched at once, while discovery is still failing.
+    expect(local.url).toBe("ws://127.0.0.1:8504/api/machines/local/events");
+    local.open();
+    local.receive(joinFrame(), unreadEvent("shared", 3));
+    await vi.waitFor(() => { expect(peers.requests).toHaveLength(2); });
+    expect(peers.logs).toContain("machine discovery failed: fetch failed; retrying in 5s");
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    await vi.waitFor(() => { expect(peers.sockets).toHaveLength(3); });
+    const sputnik = machineSocket(peers, "sputnik");
+    sputnik.open();
+    // The same raw session ID and completion order as on local: only this machine's own watermark applies.
+    sputnik.receive(joinFrame(), unreadEvent("shared", 3));
+    const luna = machineSocket(peers, "luna-7f3a");
+    luna.open();
+    luna.receive(machineStatus("epoch-1", {}), machineStatus("epoch-1", { shared: QUESTION }));
+    await vi.waitFor(() => { expect(peers.requests).toHaveLength(6); });
+
+    sputnik.close();
+    peers.catalogs.sputnik = unreadCatalog("catalog-1", [["shared", 3], ["retained", 4]]);
+    await vi.advanceTimersByTimeAsync(5_000);
+    const reconnected = machineSocket(peers, "sputnik");
+    expect(reconnected).not.toBe(sputnik);
+    reconnected.open();
+    reconnected.receive(joinFrame(), unreadEvent("retained", 4));
+    expect(local.closed).toBe(false);
+    expect(luna.closed).toBe(false);
+    await sender.stop();
+
+    expect(peers.sockets.map(({ url }) => url)).toEqual([
+      "ws://127.0.0.1:8504/api/machines/local/events",
+      "ws://127.0.0.1:8504/api/machines/sputnik/events",
+      "ws://127.0.0.1:8504/api/machines/luna-7f3a/events",
+      "ws://127.0.0.1:8504/api/machines/sputnik/events",
+    ]);
+    expect(peers.fetches.filter(({ url }) => url === MACHINE_LIST_URL)).toEqual([
+      { url: MACHINE_LIST_URL, redirect: "error" },
+      { url: MACHINE_LIST_URL, redirect: "error" },
+    ]);
+    expect(peers.fetches.filter(({ url }) => url !== MACHINE_LIST_URL).map(({ url }) => url).sort()).toEqual([
+      "http://127.0.0.1:8504/api/machines/local/sessions/unread",
+      "http://127.0.0.1:8504/api/machines/luna-7f3a/sessions/unread",
+      "http://127.0.0.1:8504/api/machines/sputnik/sessions/unread",
+      "http://127.0.0.1:8504/api/machines/sputnik/sessions/unread",
+    ]);
+    expect(peers.connections).toEqual(["https://api.push.apple.com"]);
+    for (const { token, connection } of devices) {
+      expect(peers.requests.filter(({ headers }) => headers[":path"] === `/3/device/${token}`).map(({ bodyText }) => bodyText).sort()).toEqual([
+        gatewayPayload("local", "shared", "unread", connection),
+        gatewayPayload("luna-7f3a", "shared", "question", connection),
+        gatewayPayload("sputnik", "retained", "unread", connection),
+        gatewayPayload("sputnik", "shared", "unread", connection),
+      ].sort());
+    }
+    expect(peers.requests).toHaveLength(8);
+    expect(peers.logs).toContain("ignored 4 machine list entries without a valid ID");
+    expect(peers.logs).toContain("machine sputnik: submitted unread alert to device 1");
+    const logged = peers.logs.join("\n");
+    for (const identifier of [...devices.flatMap(({ token, connection }) => [token, connection]), "shared", "retained", TEAM_ID, KEY_ID]) expect(logged).not.toContain(identifier);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("keeps watching the other machines when one has an unusable state file or an unreachable remote", async () => {
+  await useGateway();
+  const brokenFile = join(directory, `state.${createHash("sha256").update("broken").digest("hex")}.json`);
+  await writeFile(brokenFile, "{}\n");
+  const { peers, sender, socket: local } = await startSender({
+    registry: [machineList("broken", "luna-7f3a", "sputnik")],
+    catalogs: { "luna-7f3a": 502 },
+  });
+  await vi.waitFor(() => { expect(peers.sockets).toHaveLength(3); });
+  const luna = machineSocket(peers, "luna-7f3a");
+  luna.open();
+  luna.receive(joinFrame(), unreadEvent("on-luna", 1));
+  await vi.waitFor(() => { expect(peers.logs).toContain("machine luna-7f3a: disconnected from pi-web events; reconnecting in 5s"); });
+  for (const socket of [local, machineSocket(peers, "sputnik")]) {
+    socket.open();
+    socket.receive(joinFrame(), unreadEvent("session-1", 1));
+  }
+  await sender.stop();
+
+  expect(peers.logs).toContain("machine broken: not watched until the sender restarts: Alert sender state file has an unsupported format");
+  expect(peers.logs).toContain("machine luna-7f3a: unread catch-up failed: HTTP 502");
+  expect(peers.logs).toContain("machine luna-7f3a: ignored unread event: unread catch-up has not completed");
+  expect(peers.sockets.filter(({ url }) => url === local.url)).toHaveLength(1);
+  expect(sentPayloads(peers)).toEqual([gatewayPayload("local", "session-1", "unread"), gatewayPayload("sputnik", "session-1", "unread")]);
+  expect(await readFile(brokenFile, "utf8")).toBe("{}\n");
+});
+
+it("keeps case-distinct machine checkpoints independent even on a case-insensitive volume", async () => {
+  await useGateway();
+  const registry = [machineList("sputnik", "Sputnik")];
+  const first = await startSender({ registry: [...registry] });
+  await vi.waitFor(() => { expect(first.peers.sockets).toHaveLength(3); });
+  machineSocket(first.peers, "sputnik").receive(joinFrame(), unreadEvent("shared", 2));
+  machineSocket(first.peers, "Sputnik").receive(joinFrame(), unreadEvent("shared", 4));
+  await first.sender.stop();
+
+  const files = (await readdir(directory)).filter((file) => file.startsWith("state."));
+  expect(new Set(files.map((file) => file.toLowerCase())).size).toBe(2);
+  const states = await Promise.all(files.map(async (file) => JSON.parse(await readFile(join(directory, file), "utf8"))));
+  expect(Object.fromEntries(states.map(({ machine, unread }) => [machine, unread.completionOrder]))).toEqual({ sputnik: 2, Sputnik: 4 });
+
+  const second = await startSender({ registry });
+  await vi.waitFor(() => { expect(second.peers.sockets).toHaveLength(3); });
+  for (const machine of ["sputnik", "Sputnik"]) machineSocket(second.peers, machine).receive(joinFrame(), unreadEvent("shared", 3));
+  await second.sender.stop();
+  expect(sentPayloads(second.peers)).toEqual([gatewayPayload("sputnik", "shared", "unread")]);
+});
+
+it("keeps the single-machine sender's state in gateway mode and catches up each machine from its own state after a restart", async () => {
+  // Before the release transition, a single-machine sender recorded local's baseline.
+  await useGateway({ machines: undefined, machine: "local" });
+  let run = await startSender({ catalog: unreadCatalog("catalog-1", [["shared", 2]]) });
+  run.socket.open();
+  run.socket.receive(joinFrame());
+  await run.sender.stop();
+  expect(run.peers.fetches).toEqual([{ url: "http://127.0.0.1:8504/api/machines/local/sessions/unread", redirect: "error" }]);
+
+  await useGateway();
+  const sent = [];
+  // The first gateway run finds nothing new on local and only sets sputnik's baseline; the second catches up both.
+  for (const [local, sputnik] of [
+    [[["shared", 2]], [["shared", 5]]],
+    [[["shared", 6]], [["other", 7], ["shared", 5]]],
+  ]) {
+    run = await startSender({
+      registry: [machineList("sputnik")],
+      catalogs: { local: unreadCatalog("catalog-1", local), sputnik: unreadCatalog("catalog-1", sputnik) },
+    });
+    await vi.waitFor(() => { expect(run.peers.sockets).toHaveLength(2); });
+    for (const socket of run.peers.sockets) {
+      socket.open();
+      socket.receive(joinFrame());
+    }
+    await run.sender.stop();
+    sent.push(sentPayloads(run.peers));
+  }
+  expect(sent).toEqual([[], [gatewayPayload("local", "shared", "unread"), gatewayPayload("sputnik", "other", "unread")]]);
+});
+
+it("refuses both or neither of machine and machines, another machines value, or a session selector with machines", async () => {
+  const peers = fakePeers();
+  for (const [overrides, message] of [
+    [{ machines: "gateway" }, "Config must set exactly one of machine and machines"],
+    [{ machine: undefined }, "Config must set exactly one of machine and machines"],
+    [{ machine: undefined, machines: "all" }, 'Config field machines must be "gateway"'],
+    [{ machine: undefined, machines: true }, 'Config field machines must be "gateway"'],
+    [{ machine: undefined, machines: "gateway", sessionId: "session-pilot" }, "Config field sessionId requires machine, not machines"],
+  ]) {
+    await writeConfig(overrides);
+    await expect(startIosAlertSender(configPath, peers.deps)).rejects.toThrow(new Error(message));
+  }
+  expect(peers.sockets).toEqual([]);
+  expect(peers.fetches).toEqual([]);
+  expect(peers.connections).toEqual([]);
+});
+
+it("stops discovery that is waiting to retry or still reading, and watches no machine it finds afterwards", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    await useGateway();
+    let run = await startSender({ registry: [503] });
+    await vi.waitFor(() => { expect(run.peers.logs).toContain("machine discovery failed: HTTP 503; retrying in 5s"); });
+    await run.sender.stop();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(run.peers.fetches).toEqual([{ url: MACHINE_LIST_URL, redirect: "error" }]);
+
+    let answerRegistry;
+    run = await startSender({ registry: [new Promise((resolve) => { answerRegistry = resolve; })] });
+    const stopping = run.sender.stop();
+    const closedDuringDiscovery = run.socket.closed;
+    answerRegistry(machineList("sputnik"));
+    await stopping;
+    expect(closedDuringDiscovery).toBe(true);
+    expect(run.peers.sockets.map(({ url }) => url)).toEqual(["ws://127.0.0.1:8504/api/machines/local/events"]);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("runs as an installed command through a symlink, as npm installs package bins", async () => {
   const command = join(directory, "pi-web-ios-alert-sender");
   await symlink(fileURLToPath(new URL("./ios-alert-sender.mjs", import.meta.url)), command);
@@ -584,11 +809,16 @@ async function startSender(options) {
   return { peers, sender, socket: peers.sockets[0] };
 }
 
-/** Fake pi-web socket and HTTP peers plus an APNs HTTP/2 peer that rejects one device. */
-function fakePeers({ catalog = unreadCatalog("catalog-1", []), catalogStatus = 200, beforeApnsResponse } = {}) {
-  const peers = { sockets: [], fetches: [], connections: [], catalog, requests: [], logs: [], time: START_TIME };
+/**
+ * Fake pi-web socket and HTTP peers plus an APNs HTTP/2 peer that rejects one device. `catalogs` answers one
+ * machine's unread catalog by machine ID; `registry` lists the gateway's answers to successive machine list
+ * reads, each a body, an HTTP status or a thrown error, possibly behind a promise.
+ */
+function fakePeers({ catalog = unreadCatalog("catalog-1", []), catalogStatus = 200, catalogs = {}, registry = [], beforeApnsResponse } = {}) {
+  const peers = { sockets: [], fetches: [], connections: [], catalog, catalogs, registry, requests: [], logs: [], time: START_TIME };
   class FakeWebSocket {
     binaryType = "blob";
+    closed = false;
 
     constructor(url) {
       this.url = url;
@@ -612,6 +842,7 @@ function fakePeers({ catalog = unreadCatalog("catalog-1", []), catalogStatus = 2
     }
 
     close() {
+      this.closed = true;
       this.onclose();
     }
   }
@@ -619,6 +850,9 @@ function fakePeers({ catalog = unreadCatalog("catalog-1", []), catalogStatus = 2
     WebSocket: FakeWebSocket,
     fetch: async (url, { redirect }) => {
       peers.fetches.push({ url, redirect });
+      if (url === MACHINE_LIST_URL) return answer(await peers.registry.shift());
+      const machine = decodeURIComponent(new URL(url).pathname.split("/")[3]);
+      if (Object.hasOwn(peers.catalogs, machine)) return answer(await peers.catalogs[machine]);
       const body = JSON.stringify(await peers.catalog);
       return { ok: catalogStatus === 200, status: catalogStatus, text: async () => body };
     },
@@ -653,6 +887,17 @@ function fakePeers({ catalog = unreadCatalog("catalog-1", []), catalogStatus = 2
     log: (line) => { peers.logs.push(line); },
   };
   return peers;
+}
+
+function answer(value) {
+  if (value instanceof Error) throw value;
+  if (typeof value === "number") return { ok: false, status: value, text: async () => "" };
+  return { ok: true, status: 200, text: async () => JSON.stringify(value) };
+}
+
+/** The opened socket for one machine's events, by its exact route. */
+function machineSocket(peers, machine) {
+  return peers.sockets.findLast((socket) => socket.url === `ws://127.0.0.1:8504/api/machines/${encodeURIComponent(machine)}/events`);
 }
 
 function acceptedAlerts(peers) {

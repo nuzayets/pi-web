@@ -1,11 +1,12 @@
 #!/usr/bin/env node
-// Turns one pi-web machine's unread and question signals into generic alerts through
-// Apple's APNs sandbox, or production when configured. See docs/ios-alert-sender.md.
-import { createPrivateKey, sign } from "node:crypto";
+// Turns one pi-web machine's unread and question signals, or those of every machine its
+// gateway lists, into generic alerts through Apple's APNs sandbox, or production when
+// configured. See docs/ios-alert-sender.md.
+import { createHash, createPrivateKey, sign } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { readFile, rename, stat, writeFile } from "node:fs/promises";
 import { connect as connectHttp2, constants as http2Constants } from "node:http2";
-import { dirname, resolve } from "node:path";
+import { dirname, join, parse, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 // Device and provider tokens go only to Apple: the config picks one of these by name, never a URL.
@@ -27,6 +28,11 @@ const CONNECTION_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const REGISTRATION_FORMAT_VERSION = 1;
 const REGISTRATION_MAX_DEVICES = 64;
 const REGISTERED_TOKEN_PATTERN = /^(?:[0-9a-f]{2}){1,100}$/;
+// The `machines` config value that watches every machine the gateway lists. Exported so an installer can
+// tell a sender that supports it from an older one.
+export const GATEWAY_MACHINES = "gateway";
+// Machine IDs reach logs and file names (encoded), so control characters are refused.
+const MACHINE_ID_PATTERN = /^[^\p{Cc}]{1,256}$/u;
 
 /**
  * @typedef {{ machine: string, session: string, kind: "unread" | "question" }} Alert
@@ -41,8 +47,8 @@ const REGISTERED_TOKEN_PATTERN = /^(?:[0-9a-f]{2}){1,100}$/;
  */
 
 /**
- * Start forwarding alerts for the machine named in the config file. Network and
- * clock built-ins are injectable so tests never reach pi-web or Apple.
+ * Start forwarding alerts for the machine named in the config file, or for every machine its gateway
+ * lists. Network and clock built-ins are injectable so tests never reach pi-web or Apple.
  */
 export async function startIosAlertSender(configPath, {
   WebSocket: WebSocketImpl = globalThis.WebSocket,
@@ -52,45 +58,159 @@ export async function startIosAlertSender(configPath, {
   log = (line) => { console.log(`${new Date().toISOString()} ${line}`); },
 } = {}) {
   const config = await loadConfig(configPath);
-  const urls = machineUrls(config.piWebUrl, config.machine);
+  const base = loopbackBase(config.piWebUrl);
   const privateKey = createPrivateKey(await readPrivateFile(config.keyFile, "APNs key file"));
   if (privateKey.asymmetricKeyType !== "ec" || privateKey.asymmetricKeyDetails?.namedCurve !== "prime256v1") {
     throw new Error("APNs key file must contain a P-256 (ES256) private key");
   }
   // Refuses a malformed recipient file before connecting, in either mode.
   await recipientsNow();
-  let state = await loadState(config.stateFile, config.machine);
   const apns = createApnsClient({ ...config, privateKey, connect, now, log });
 
   let stopped = false;
-  let socket;
-  let reconnectTimer;
-  // One chain orders catch-up, live frames and state writes.
-  let work = Promise.resolve();
-  const enqueue = (task) => {
-    work = work.then(task).catch((error) => { log(`alert processing failed: ${describeError(error)}`); });
-  };
+  // The configured machine's feed starts here, so it never waits for, or depends on, gateway discovery.
+  const feeds = [await startMachineFeed(config.machine, config.stateFile)];
+  let discoveryTimer;
+  let discovery = config.gateway ? discoverMachines() : Promise.resolve();
 
-  async function commit(decide) {
-    const decision = decide(state);
-    if (decision.state === state) return;
-    state = decision.state;
-    // Saved before submission: a crash may drop an alert, and repeats one only after a logged save failure.
+  /**
+   * Reads the gateway's machine list once per start, retrying until it answers, and watches each
+   * other machine on its own feed. Machines added or removed later take effect at the next start.
+   */
+  async function discoverMachines() {
+    let machines;
     try {
-      await saveState(config.stateFile, state);
+      // Only IDs matter; an offline peer must not hold up discovery of its siblings.
+      const response = await fetchImpl(new URL("api/machines?identity=cached", base).href, { redirect: "error", signal: AbortSignal.timeout(CATALOG_REQUEST_TIMEOUT_MS) });
+      if (!response.ok) throw new Error(`HTTP ${String(response.status)}`);
+      machines = parseMachineList(parseJson(await response.text(), "machine list"), log);
     } catch (error) {
-      log(`could not save sender state: ${describeError(error)}`);
+      if (stopped) return;
+      log(`machine discovery failed: ${describeError(error)}; retrying in ${String(RECONNECT_DELAY_MS / 1000)}s`);
+      discoveryTimer = setTimeout(() => { discovery = discoverMachines(); }, RECONNECT_DELAY_MS);
+      return;
     }
-    // The selector withholds only submission, so state still advances past other sessions' alerts.
-    const alerts = config.sessionId === undefined ? decision.alerts : decision.alerts.filter((alert) => alert.session === config.sessionId);
-    if (alerts.length > 0) await deliver(alerts);
+    for (const machine of machines) {
+      if (stopped) return;
+      if (machine === config.machine) continue;
+      // One machine's unusable state file leaves the others watched.
+      try {
+        const stateFile = machineStateFile(config.stateFile, machine);
+        if (stateFile === config.registrationFile) throw new Error("its state file would be the registration file");
+        feeds.push(await startMachineFeed(machine, stateFile));
+      } catch (error) {
+        log(`machine ${machine}: not watched until the sender restarts: ${describeError(error)}`);
+      }
+    }
+  }
+
+  async function startMachineFeed(machine, stateFile) {
+    const urls = machineUrls(base, machine);
+    let state = await loadState(stateFile, machine);
+    const note = config.gateway ? (line) => { log(`machine ${machine}: ${line}`); } : log;
+    let socket;
+    let reconnectTimer;
+    // One chain per machine orders catch-up, live frames and state writes.
+    let work = Promise.resolve();
+    const enqueue = (task) => {
+      work = work.then(task).catch((error) => { note(`alert processing failed: ${describeError(error)}`); });
+    };
+
+    async function commit(decide) {
+      const decision = decide(state);
+      if (decision.state === state) return;
+      state = decision.state;
+      // Saved before submission: a crash may drop an alert, and repeats one only after a logged save failure.
+      try {
+        await saveState(stateFile, state);
+      } catch (error) {
+        note(`could not save sender state: ${describeError(error)}`);
+      }
+      // The selector withholds only submission, so state still advances past other sessions' alerts.
+      const alerts = config.sessionId === undefined ? decision.alerts : decision.alerts.filter((alert) => alert.session === config.sessionId);
+      if (alerts.length > 0) await deliver(alerts, note);
+    }
+
+    /** Returns whether the unread watermark now reflects the current catalog. */
+    async function catchUpUnread() {
+      let catalog;
+      try {
+        // A redirect could leave loopback, the only host the sender trusts.
+        const response = await fetchImpl(urls.unread, { redirect: "error", signal: AbortSignal.timeout(CATALOG_REQUEST_TIMEOUT_MS) });
+        if (!response.ok) throw new Error(`HTTP ${String(response.status)}`);
+        catalog = parseUnreadCatalog(parseJson(await response.text(), "unread catalog"));
+      } catch (error) {
+        note(`unread catch-up failed: ${describeError(error)}`);
+        return false;
+      }
+      await commit((current) => applyUnreadCatalog(current, catalog));
+      return true;
+    }
+
+    function connectEvents() {
+      if (stopped) return;
+      const connection = new WebSocketImpl(urls.events);
+      // pi-web's proxy forwards the daemon's JSON as binary frames, which Node
+      // would otherwise deliver as Blobs that cannot be read synchronously.
+      connection.binaryType = "arraybuffer";
+      socket = connection;
+      // The web tier opens the socket before the daemon subscribes it, and a
+      // marker created in between is in neither a catalog read at open nor the
+      // stream. The daemon's first frame is its status snapshot, sent once the
+      // subscription is live, so catch-up starts there.
+      let joined = false;
+      // Live unread events wait behind the catalog request and are dropped until
+      // it succeeds, so they cannot move the watermark past a missed entry.
+      let caughtUp = false;
+      connection.onopen = () => { note("connected to pi-web events"); };
+      connection.onmessage = (message) => {
+        let frame;
+        try {
+          frame = parseEventFrame(message.data);
+        } catch (error) {
+          note(`ignored event frame: ${describeError(error)}`);
+          return;
+        }
+        if (frame?.type === "machine.status" && !joined) {
+          joined = true;
+          enqueue(async () => {
+            caughtUp = await catchUpUnread();
+            if (!caughtUp) connection.close();
+          });
+        }
+        if (frame?.type === "machine.status") enqueue(() => commit((current) => applyMachineStatus(current, frame.status)));
+        if (frame?.type === "sessions.unread") {
+          enqueue(() => {
+            if (caughtUp) return commit((current) => applyUnreadEvent(current, frame));
+            note("ignored unread event: unread catch-up has not completed");
+            return undefined;
+          });
+        }
+      };
+      connection.onclose = () => {
+        if (socket === connection) socket = undefined;
+        if (stopped) return;
+        const phase = joined ? "" : " before the session daemon sent its status snapshot";
+        note(`disconnected from pi-web events${phase}; reconnecting in ${String(RECONNECT_DELAY_MS / 1000)}s`);
+        reconnectTimer = setTimeout(connectEvents, RECONNECT_DELAY_MS);
+      };
+    }
+
+    connectEvents();
+    return {
+      async stop() {
+        clearTimeout(reconnectTimer);
+        socket?.close();
+        await work;
+      },
+    };
   }
 
   function recipientsNow() {
     return config.registrationFile === undefined ? readRecipients(config.deviceTokenFile) : readRegistrations(config.registrationFile);
   }
 
-  async function deliver(alerts) {
+  async function deliver(alerts, note) {
     let recipients;
     let noDevices = 0;
     for (const [alertIndex, alert] of alerts.entries()) {
@@ -98,7 +218,7 @@ export async function startIosAlertSender(configPath, {
         // Refresh enrollments between alerts, but keep the manual token file's batch behavior.
         if (config.registrationFile !== undefined || recipients === undefined) recipients = await recipientsNow();
       } catch (error) {
-        log(`skipped ${String(alerts.length - alertIndex)} alert(s): ${describeError(error)}`);
+        note(`skipped ${String(alerts.length - alertIndex)} alert(s): ${describeError(error)}`);
         break;
       }
       const payload = alertPayload(alert);
@@ -110,90 +230,24 @@ export async function startIosAlertSender(configPath, {
         const device = `device ${String(index + 1)}`;
         try {
           const response = await apns.send(deviceToken, connection === undefined ? payload : { ...payload, connection });
-          log(response.status === 200
+          note(response.status === 200
             ? `submitted ${alert.kind} alert to ${device}`
             : `APNs rejected ${alert.kind} alert for ${device}: HTTP ${String(response.status)}${response.reason === undefined ? "" : ` ${response.reason}`}`);
         } catch (error) {
-          log(`APNs request for ${device} failed: ${describeError(error)}`);
+          note(`APNs request for ${device} failed: ${describeError(error)}`);
         }
       }
       if (!attempted) noDevices += 1;
     }
-    if (noDevices > 0) log(`no enrolled devices for ${String(noDevices)} alert(s)`);
+    if (noDevices > 0) note(`no enrolled devices for ${String(noDevices)} alert(s)`);
   }
 
-  /** Returns whether the unread watermark now reflects the current catalog. */
-  async function catchUpUnread() {
-    let catalog;
-    try {
-      // A redirect could leave loopback, the only host the sender trusts.
-      const response = await fetchImpl(urls.unread, { redirect: "error", signal: AbortSignal.timeout(CATALOG_REQUEST_TIMEOUT_MS) });
-      if (!response.ok) throw new Error(`HTTP ${String(response.status)}`);
-      catalog = parseUnreadCatalog(parseJson(await response.text(), "unread catalog"));
-    } catch (error) {
-      log(`unread catch-up failed: ${describeError(error)}`);
-      return false;
-    }
-    await commit((current) => applyUnreadCatalog(current, catalog));
-    return true;
-  }
-
-  function connectEvents() {
-    const connection = new WebSocketImpl(urls.events);
-    // pi-web's proxy forwards the daemon's JSON as binary frames, which Node
-    // would otherwise deliver as Blobs that cannot be read synchronously.
-    connection.binaryType = "arraybuffer";
-    socket = connection;
-    // The web tier opens the socket before the daemon subscribes it, and a
-    // marker created in between is in neither a catalog read at open nor the
-    // stream. The daemon's first frame is its status snapshot, sent once the
-    // subscription is live, so catch-up starts there.
-    let joined = false;
-    // Live unread events wait behind the catalog request and are dropped until
-    // it succeeds, so they cannot move the watermark past a missed entry.
-    let caughtUp = false;
-    connection.onopen = () => { log("connected to pi-web events"); };
-    connection.onmessage = (message) => {
-      let frame;
-      try {
-        frame = parseEventFrame(message.data);
-      } catch (error) {
-        log(`ignored event frame: ${describeError(error)}`);
-        return;
-      }
-      if (frame?.type === "machine.status" && !joined) {
-        joined = true;
-        enqueue(async () => {
-          caughtUp = await catchUpUnread();
-          if (!caughtUp) connection.close();
-        });
-      }
-      if (frame?.type === "machine.status") enqueue(() => commit((current) => applyMachineStatus(current, frame.status)));
-      if (frame?.type === "sessions.unread") {
-        enqueue(() => {
-          if (caughtUp) return commit((current) => applyUnreadEvent(current, frame));
-          log("ignored unread event: unread catch-up has not completed");
-          return undefined;
-        });
-      }
-    };
-    connection.onclose = () => {
-      if (socket === connection) socket = undefined;
-      if (stopped) return;
-      const phase = joined ? "" : " before the session daemon sent its status snapshot";
-      log(`disconnected from pi-web events${phase}; reconnecting in ${String(RECONNECT_DELAY_MS / 1000)}s`);
-      reconnectTimer = setTimeout(connectEvents, RECONNECT_DELAY_MS);
-    };
-  }
-
-  connectEvents();
   return {
-    /** Disconnect, finish queued alerts, then release the APNs connection. */
+    /** End discovery, disconnect every machine, finish queued alerts, then release the APNs connection. */
     async stop() {
       stopped = true;
-      clearTimeout(reconnectTimer);
-      socket?.close();
-      await work;
+      clearTimeout(discoveryTimer);
+      await Promise.all([discovery, ...feeds.map((feed) => feed.stop())]);
       apns.close();
     },
   };
@@ -351,6 +405,14 @@ async function loadConfig(configPath) {
   if (environment !== "sandbox" && environment !== "production") {
     throw new Error('Config field apnsEnvironment must be "sandbox" or "production"');
   }
+  // One named machine, or every machine the gateway lists; never both.
+  if ((config.machine === undefined) === (config.machines === undefined)) {
+    throw new Error("Config must set exactly one of machine and machines");
+  }
+  const gateway = config.machines !== undefined;
+  if (gateway && config.machines !== GATEWAY_MACHINES) throw new Error(`Config field machines must be "${GATEWAY_MACHINES}"`);
+  // A raw session ID can repeat on several machines, so the selector belongs to single-machine configs.
+  if (gateway && config.sessionId !== undefined) throw new Error("Config field sessionId requires machine, not machines");
   // Optional so existing configs keep alerting for every session; when set, only exactly this session alerts.
   const sessionId = config.sessionId === undefined ? undefined : text("sessionId");
   const registrationFile = config.registrationFile === undefined ? undefined : fileFromConfig("registrationFile");
@@ -360,7 +422,9 @@ async function loadConfig(configPath) {
     apnsOrigin: APNS_ORIGINS[environment],
     sessionId,
     piWebUrl: text("piWebUrl"),
-    machine: text("machine"),
+    // The gateway's own machine keeps the configured state file.
+    machine: gateway ? "local" : text("machine"),
+    gateway,
     bundleId: text("bundleId"),
     teamId: text("teamId"),
     keyId: text("keyId"),
@@ -371,13 +435,17 @@ async function loadConfig(configPath) {
   };
 }
 
-/** Machine-scoped routes keep the alert's machine id meaningful when more machines are added later. */
-function machineUrls(piWebUrl, machine) {
+function loopbackBase(piWebUrl) {
   const base = new URL(piWebUrl);
   if (base.protocol !== "http:" || !LOOPBACK_HOSTNAMES.has(base.hostname)) {
     throw new Error("Config field piWebUrl must be an http:// URL on this host's loopback interface");
   }
   if (!base.pathname.endsWith("/")) base.pathname += "/";
+  return base;
+}
+
+/** Machine-scoped routes keep the alert's machine ID meaningful; through a gateway they reach that machine. */
+function machineUrls(base, machine) {
   const machinePath = `api/machines/${encodeURIComponent(machine)}/`;
   const events = new URL(`${machinePath}events`, base);
   events.protocol = "ws:";
@@ -472,6 +540,13 @@ async function loadState(path, machine) {
   return state;
 }
 
+function machineStateFile(stateFile, machine) {
+  const { dir, name, ext } = parse(stateFile);
+  // Distinct IDs must not share a checkpoint on a case-insensitive volume.
+  const key = createHash("sha256").update(machine).digest("hex");
+  return join(dir, `${name}.${key}${ext}`);
+}
+
 async function saveState(path, state) {
   const temporaryPath = `${path}.tmp`;
   await writeFile(temporaryPath, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
@@ -515,6 +590,16 @@ function parseUnreadCatalog(value) {
       return { sessionId: requireText(entry.sessionId, "unread catalog sessionId"), completionOrder: requireCompletionOrder(entry.completionOrder) };
     }),
   };
+}
+
+/** The gateway's `GET /api/machines`. Entries without a usable ID are skipped, not fatal. */
+function parseMachineList(value, log) {
+  if (!isRecord(value) || !Array.isArray(value.machines)) throw new Error("machine list must list machines");
+  const ids = value.machines.map((entry) => (isRecord(entry) ? entry.id : undefined));
+  // URL resolution collapses dot segments even after encodeURIComponent.
+  const valid = ids.filter((id) => typeof id === "string" && id !== "." && id !== ".." && MACHINE_ID_PATTERN.test(id));
+  if (valid.length < ids.length) log(`ignored ${String(ids.length - valid.length)} machine list entries without a valid ID`);
+  return [...new Set(valid)];
 }
 
 /** Unlike `JSON.parse` errors, the message quotes no input, which may hold paths or identifiers. */
