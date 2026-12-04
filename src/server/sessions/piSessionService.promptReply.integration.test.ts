@@ -94,6 +94,46 @@ describe.runIf(sdkReportsPromptMessages)("prompt reply link with an SDK that rep
     });
   });
 
+  const notices: { delivery: string; extension: InlineExtension }[] = [
+    {
+      delivery: "a turn_end boundary draft",
+      extension: (pi) => {
+        let sent = false;
+        pi.on("turn_end", () => {
+          if (sent) return undefined;
+          sent = true;
+          return { entries: [{ type: "custom_message", customType: "web-search-content-ready", content: "Content ready", display: true }] };
+        });
+      },
+    },
+    ...(["steer", undefined] as const).map((deliverAs) => ({
+      delivery: deliverAs === undefined ? "a message sent without a turn" : `a message delivered as ${deliverAs}`,
+      extension: ((pi) => {
+        let sent = false;
+        pi.on("tool_execution_end", () => {
+          if (sent) return;
+          sent = true;
+          pi.sendMessage({ customType: "web-search-content-ready", content: "Content ready", display: true }, deliverAs === undefined ? { triggerTurn: false } : { deliverAs });
+        });
+      }) satisfies InlineExtension,
+    })),
+  ];
+
+  it.each(notices)("links the final when an extension adds a notice as $delivery between tool rounds", async ({ extension }) => {
+    await withHostedSession([
+      reply([{ type: "toolCall", id: "search-call", name: "lookup", arguments: {} }]),
+      reply([{ type: "toolCall", id: "fetch-call", name: "lookup", arguments: {} }]),
+      reply([{ type: "text", text: "Final" }]),
+    ], [extension], async ({ service, ref, session, hub, modelRequests }) => {
+      await service.prompt(ref, "Search the web", undefined, undefined, { requestId: "voice-1" });
+      await vi.waitFor(() => { expect(settledCount(hub)).toBe(1); });
+
+      expect(modelRequests[1]).toContain("Content ready");
+      expect(modelInputKinds(session)).toEqual(["user", "assistant", "toolResult", "custom_message", "assistant", "toolResult", "assistant"]);
+      expect(promptReplies(hub)).toEqual([{ requestId: "voice-1", entryId: session.sessionManager.getBranch().at(-1)?.id }]);
+    });
+  });
+
   it.runIf(!sdkReportsQueuedMessages)("stays silent for both requests when the SDK does not report a queued prompt's message", async () => {
     const first = heldReply([{ type: "text", text: "Answer to first" }]);
     await withHostedSession([first.reply, reply([{ type: "text", text: "Answer to second" }])], [], async ({ service, ref, session, hub }) => {
