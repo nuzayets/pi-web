@@ -5298,6 +5298,8 @@ export class PiSessionService implements SessionRouteService {
    * queued, was its only input: no other user, custom or extension message
    * (steered, queued, or a boundary draft such as an agent_before_settle
    * continuation), no compaction and no replacing context edit in that segment.
+   * A custom message arriving while the run continues after a tool round anyway
+   * is an extension's notice, not a request, and leaves the segment as it is.
    * The run must not be aborted or have left a failed input behind, and its last
    * assistant message must have ended after that input, stopped cleanly, been
    * saved, and be the transcript's newest entry. Each submission is named at
@@ -5314,6 +5316,10 @@ export class PiSessionService implements SessionRouteService {
     const run = this.promptReplyRuns.get(session);
     if (run === undefined) return undefined;
     const role = getString(message, "role");
+    const entry = eventType === "entry_appended" ? getProperty(event, "entry") : undefined;
+    const entryType = getString(entry, "type");
+    if (run.replied && getString(run.finalReply, "stopReason") === "toolUse"
+      && ((eventType === "message_start" && role === "custom") || entryType === "custom_message")) return undefined;
     const openSegment = (addsInput: boolean): void => {
       // A retry can recover this input; a reply to a later input cannot.
       if (addsInput) {
@@ -5343,8 +5349,6 @@ export class PiSessionService implements SessionRouteService {
       // custom message (even a hidden one), an extension compaction, or a context
       // edit replacing earlier content. A null replacement only omits content,
       // as the SDK does for a failed reply it retries.
-      const entry = getProperty(event, "entry");
-      const entryType = getString(entry, "type");
       const addsInput = entryType === "message" || entryType === "custom_message";
       if (addsInput || entryType === "compaction" || (entryType === "context_edit" && getProperty(entry, "replacement") !== null)) {
         openSegment(addsInput);
