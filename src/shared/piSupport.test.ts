@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { isOlderThanSupportedPi, loadedPiVersion, supportedPiMinimumVersion, versionRangeFloor } from "./piSupport.js";
+import { isOlderThanSupportedPi, loadedPiVersion, supportedPiMinimumVersion, tarballVersion, versionRangeFloor } from "./piSupport.js";
 
 describe("supported Pi minimum", () => {
   it("is declared by the shipped package.json as a parseable development dependency floor", () => {
@@ -14,6 +14,15 @@ describe("supported Pi minimum", () => {
       devDependencies: { "@earendil-works/pi-coding-agent": "^1.6.3" },
     })).toBe("1.6.3");
     expect(supportedPiMinimumVersion({ peerDependencies: { "@earendil-works/pi-coding-agent": "*" } })).toBeUndefined();
+  });
+
+  it("reads the version of a patched Pi tarball", () => {
+    const url = "https://github.com/nuzayets/pi/releases/download/pi-coding-agent-v1.9.1-p5yr.5/earendil-works-pi-coding-agent-1.9.1-a6cd2c2de96e.tgz";
+    expect(supportedPiMinimumVersion({ devDependencies: { "@earendil-works/pi-coding-agent": url } })).toBe("1.9.1");
+    expect(tarballVersion("https://example.com/pi-coding-agent-1.9.1.tgz")).toBe("1.9.1");
+    for (const spec of ["file:pi-coding-agent-1.9.1.tgz", "https://example.com/pi.tgz", "github:earendil-works/pi"]) {
+      expect(tarballVersion(spec)).toBeUndefined();
+    }
   });
 
   it("takes the floor of single-comparator ranges only", () => {

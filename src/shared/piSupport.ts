@@ -24,7 +24,12 @@ export function supportedPiMinimumVersion(packageJson: unknown): string | undefi
   const devDependencies = packageJson["devDependencies"];
   if (!isRecord(devDependencies)) return undefined;
   const range = devDependencies[PI_CODING_AGENT_PACKAGE];
-  return typeof range === "string" ? versionRangeFloor(range) : undefined;
+  return typeof range === "string" ? versionRangeFloor(range) ?? tarballVersion(range) : undefined;
+}
+
+/** Version in a tarball URL named `<package>-<version>[-<hash>].tgz`, such as a patched Pi build. */
+export function tarballVersion(spec: string): string | undefined {
+  return /^https:\/\/\S+-(\d+\.\d+\.\d+)(?:-[0-9a-f]{12})?\.tgz$/u.exec(spec.trim())?.[1];
 }
 
 /**
